@@ -54,6 +54,11 @@ class ROIResult:
     screen_area: int = 0
     reason: str = ""
     regions: List[BBox] = field(default_factory=list)
+    # True when this is the *scheduled* refresh (the periodic one that has
+    # to cover the whole screen to confirm what is gone - P4, item A).
+    # The scheduled refresh reads every tile, the big-change refresh only
+    # reads the tiles that changed.
+    scheduled: bool = False
 
     @property
     def changed_ratio(self) -> float:

@@ -67,20 +67,25 @@ capture (200 ms poll)
   -> tiled refresh (grid of tiles, only the changed ones)        [P3]
   -> OCR (full frame, the ROI crops or the tiles, in parallel)   [P2][P3]
   -> filter (drop numbers / symbols / conf < 0.5 / < 2 chars)
+  -> ignore patterns (the permanent noise is dropped)              [P4]
   -> grouping (vertical gap -> paragraph block; speaker name)   [P2]
   -> adaptive grouping (the gaps follow the measured font)       [P3]
+  -> fragment block drop (a block of UI fragments is dropped)    [P4]
   -> merge with the known blocks outside the ROI                 [P2]
-  -> debounce (block must be still ~120 ms)
+  -> debounce (block must be still ~120 ms, keyed by the text)    [P4]
   -> cache lookup (SQLite, normalized key)
   -> UI label check (a menu header is kept in English)           [P2]
+  -> UI fragment check (1-2 words, no sentence -> English)       [P4]
   -> split into sentences (regex, Stanza as fallback)           [P2][P3]
+  -> date placeholder protect (XDATE0X, a date is a whole)      [P4]
   -> number placeholder protect (XNUM0X / XPCT0X)               [P2]
   -> glossary protect (placeholder)
   -> translate (batch, in a background thread)                   [P3]
   -> glossary restore
-  -> number placeholder restore + digit alignment check         [P2]
+  -> number/date placeholder restore + digit alignment check    [P2][P4]
   -> overlay render (wrapped text over the original bbox)       [P2]
   -> session history append (exactly once per block)
+  -> timing log append (one line per cycle)                     [P4]
 ```
 
 Threads: a **worker thread** does capture / OCR, a **translation thread**
@@ -112,6 +117,20 @@ overlay. The game must not stutter.
 - Every `roi_full_refresh_ms` (2000 ms) or every `roi_full_refresh_frames`
   (10 frames): the same tiled refresh runs, so the blocks whose source text
   is gone are pruned.
+
+### P4 refresh schedule (the current behaviour)
+
+- The **scheduled** refresh reads **every** tile of the screen, not only the
+  changed ones: a tile without text is what confirms that the text that was
+  in it is gone. It runs **even when the screen did not change** (a static
+  screen is exactly what follows a menu that closes).
+- A block is removed after **two** confirmations, and a block that has not
+  been confirmed for `stale_timeout_ms` (3000 ms) is removed anyway.
+- The **debounce is keyed by the normalized text**, not by the bounding box:
+  the box of a line that is still being typed grows at every keystroke, so
+  the box-keyed timer never expired and the dialogue was never translated.
+- A block whose debounce expires is translated **even when the screen did
+  not change** in between.
 
 ---
 
@@ -182,9 +201,10 @@ python -c "from transformers import MarianMTModel, MarianTokenizer; M='Helsinki-
 | `src/roi.py` | ROI computation, per-region ROI, tiled refresh, bbox offsets (`P2`/`P3`) |
 | `src/ocr.py` | RapidOCR wrapper, `OCRLine` (text + bbox + confidence), the ROI engine, the parallel pool (`P2`/`P3`) |
 | `src/filter.py` | drops noise lines, `FilterReport` |
+| `src/ignore.py` | the regular expressions of the text that is never translated (`P4`) |
 | `src/grouping.py` | `group_lines`, `detect_speaker`, `TextBlock`, adaptive gaps (`P2`/`P3`) |
 | `src/speakers.py` | UI label blacklist + roster, `SpeakerVocabulary` (`P2`) |
-| `src/sentences.py` | sentence splitting, number placeholder protect / restore (`P2`/`P3`) |
+| `src/sentences.py` | sentence splitting, number/date placeholder protect / restore, the UI fragment rule (`P2`/`P3`/`P4`) |
 | `src/wrapping.py` | greedy word wrapping, `fit_text` (`P2`) |
 | `src/cache.py` | SQLite `cache` + `history` tables, `normalize()` |
 | `src/glossary.py` | placeholder protect / restore |
@@ -192,10 +212,11 @@ python -c "from transformers import MarianMTModel, MarianTokenizer; M='Helsinki-
 | `src/offline.py` | patches Stanza so Argos never downloads anything |
 | `src/overlay.py` | PyQt6 transparent click-through window, `OverlayItem`, the HUD (`P2`/`P3`) |
 | `src/session.py` | session history file, `SessionLog` |
-| `src/pipeline.py` | connects the stages, `StageTimings` per stage (`P2`/`P3`) |
+| `src/pipeline.py` | connects the stages, `StageTimings` per stage (`P2`/`P3`/`P4`) |
 | `src/async_translate.py` | the background translation thread (`P3`) |
 | `src/hud.py` | the live latency HUD state and the formatting (`P3`) |
 | `src/display.py` | per-monitor DPI and hot-plug, `DisplayWatcher` (`P3`) |
+| `src/timing_log.py` | the persistent per-cycle timing log (`P4`) |
 | `src/main.py` | entry point, worker thread, UI thread, F8 hotkey, F9 HUD (`P2`/`P3`) |
 
 ---
@@ -319,3 +340,49 @@ criteria are in `REPORT.md` (the P3 report).
    bounding box of the changed pixels instead.
 4. **The hot-plug was not tested with a real second monitor** (the machine
    has one). It is exercised through the tests with a mocked size change.
+
+### P4 status (2026-11-28) - DONE
+
+P4 fixes the bugs of the **first real-game test** (2026-11-28). No new
+feature. The three real screenshots are in `tests/fixtures/real/` and are
+**never committed** (they hold the player's User ID).
+
+| Item | Result |
+| --- | --- |
+| A. Stale overlays | **Done.** The scheduled refresh reads **every** tile (so a tile without text confirms an absence) and it runs **even when the screen did not change**. A block is removed after two confirmations, and after `stale_timeout_ms` (3 s) as a safety net. |
+| B. Missing dialogue | **Done.** The debounce was keyed by the **bbox**, which grows while the game types a line, so the timer never expired. It is now keyed by the normalized text, and an expired block is translated even on a static frame. |
+| C. Overlay style | **Done.** `text_color: #FFFFFF`, `background_alpha: 160` (semi-transparent), `speaker_color: #8CFF8C`. The opaque look is reachable with `background_alpha: 255`. |
+| D. Permanent noise | **Done.** `src/ignore.py` + the `ignore_patterns` config key. The `User ID` watermark and the Windows activation watermark are dropped **before the grouping**. |
+| E. UI fragments and dates | **Done.** A block of 1-2 words with no sentence structure is kept in English and is **not** drawn over the original text. A date is protected as a whole (`May 26` never becomes `Thang 26 7`). |
+| F. Speed | **Done.** `src/timing_log.py` appends one line per cycle to `data/timings.log`. The recognition pool is now **shared** by every path: the scheduled refresh went from **1850 ms** to **394 ms**. |
+
+- Tests: **209 passed** (178 in P3, 31 new in P4).
+- The new fixtures are **k** (the Terminal screen, then the gameplay without
+  it) and **l** (the Mulan dialogue of the real game).
+- The in-game ROI path on the real screenshots: **~28 ms** median.
+- The scheduled tiled refresh on the real screenshots: **394-598 ms** median.
+
+### P4 config keys
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ignore_patterns` | 4 regexes | the permanent on-screen noise, dropped before the grouping |
+| `stale_timeout_ms` | `3000` | a block not confirmed for this long is removed |
+| `timings_log_enabled` | `true` | append one line per cycle to the timing log |
+| `timings_log_path` | `data/timings.log` | the path of the timing log |
+| `overlay.text_color` | `#FFFFFF` | the colour of the translated text |
+| `overlay.speaker_color` | `#8CFF8C` | the colour of the speaker name |
+| `overlay.background_alpha` | `160` | 160 = semi-transparent, 255 = fully opaque |
+
+### P4 ideas (not yet implemented)
+
+1. **The OCR detection is still the bottleneck** on the real screenshots
+   (2560x1600): 339-590 ms for a full read. The detection model and the
+   detection scale are the next levers (the P3 ideas 1 and 2 still apply).
+2. The **scheduled refresh reads every tile**, so it costs about as much as
+   a full read. A cheaper way to confirm an absence would be to keep the
+   detection boxes of the last refresh and to re-recognize only the boxes
+   that changed.
+3. The **OCR of the HUD elements** of the game still produces noise (the
+   "TANAUNOI MAX Ca ngoi Acent Hallowed reach Expration" line). The
+   fragment rule keeps it off the screen, but it is still read.

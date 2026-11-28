@@ -1,55 +1,133 @@
-# P3 RESUME - Continue P3 from src/display.py, do not restart
+# P4 - Fix real-game bugs: stale overlays, missing dialogue translation, garbage translations, overlay style
 
-## ROLE
-You are a senior Python developer. You resume an interrupted phase of work, finish it cleanly, and never redo work that is already done. You never fabricate numbers.
+## Context
+Repo: D:\translate_wuwa. GitHub: https://github.com/TranDaiHiep2006/translate_wuwa
+P3 is done and pushed (HEAD 814a643, 15 commits, pytest 178 passed).
+P4 fixes ONLY bugs found in the first real-game test on 2026-11-28. No new features.
+Read PROJECT_CONTEXT.md and REPORT.md first. Reply in English only, always.
 
-## CONTEXT
-- This is a RESUME prompt for P3 of the WuWa Screen Translation Tool. The P3 work was interrupted while implementing item F (per-monitor DPI hot-plug) in src/display.py. Do NOT restart P3 from scratch. Do NOT redo items A-E if they are already done and tested.
-- Read PROJECT_CONTEXT.md and REPORT.md first for full project context. They are the canonical sources. The P3 brief is in prompt.md from the start of this chat; re-read it before continuing.
-- Local path: D:\translate_wuwa
-- GitHub repo: https://github.com/TranDaiHiep2006/translate_wuwa
-- P2 status (verified on GitHub, code HEAD 29c3eee, report HEAD 430b736, 10 commits): pytest 108 passed. In-game ROI path 143 ms on a good run, full-frame sweep 802 ms warm / 1741 ms cold.
-- The user pasted the current src/display.py content into the chat, but the pasted text is corrupted by chat formatting (collapsed import lines, stray markers). The file on disk is the source of truth. Read D:\translate_wuwa\src\display.py from disk and ignore the formatting of the pasted copy.
+## Evidence - the three real-game screenshots
+The user copied them here (local only, they contain the player's User ID):
+  tests/fixtures/real/real_1_open_world.png
+  tests/fixtures/real/real_2_dialogue_mulan.png
+  tests/fixtures/real/real_3_stale_overlays.png
+NEVER commit these three files to GitHub. Add tests/fixtures/real/ to .gitignore
+if it is not there already. For committed regression tests, recreate the failing
+cases as Pillow fixtures (like the P1/P2 fixtures) or as unit tests on the
+offending strings, never by committing the real screenshots.
 
-## FIRST STEP - INSPECT THE CURRENT STATE BEFORE WRITING ANY CODE
-1. Run git status and git log --oneline -15. Record which files are modified, staged, untracked, or already committed for P3.
-2. Read src/display.py from disk. Run python -m py_compile src/display.py. If it has a syntax error, fix only the syntax, then report what was broken.
-3. For each P3 item (A tiled refresh + per-region ROI + parallel OCR, B downscaled diff, C async pipeline, D adaptive grouping, E latency HUD, F hot-plug, G sentence splitter hardening), check the code and the tests and record DONE, PARTIAL, or NOT STARTED, with the evidence (file + test names). Do not trust memory: check the files.
-4. Run python -m pytest -q and record the current pass/fail count. If tests fail, fix the failures before adding new work.
-5. Report this state check in the final REPORT, so the next reader can see exactly where P3 was resumed from.
+What the screenshots show:
+1. real_1: two black overlay boxes in the middle of the screen showing
+   "User ID: 906042256" - the game's permanent watermark from the bottom-right
+   corner, OCR'd and drawn at the wrong position, and never removed.
+2. real_2: dialogue with Mulan, "Hello, welcome to Jinzhou City." - NO
+   translation overlay at all, while TRANSLATING is on.
+3. real_3: stale blocks from the Terminal menu screen still visible during
+   gameplay ("User ID: Team Resonator Bank", "Rank 7", "Thang 26 7"), garbage
+   translations ("MAX Ca ngoi Acent Hallowed reach Expration: 100%",
+   "Lahai-Roi: Bang tai cac tu cuoi", "Tran That"), and the dialogue line
+   "Last but not least, thank you for choosing our services." still in English
+   with no translation.
 
-## CONTINUE FROM HERE, IN THIS ORDER
-1. Finish item F (hot-plug) from the current src/display.py: the file already contains DisplayState, read_dpi, DisplayWatcher (observe, on_changed, describe), and restart_capture. Finish the wiring: poll DisplayWatcher.observe() from the worker thread on every frame (cheap size check; DPI query only when the size changed), on a detected change call restart_capture() to close and recreate the capture backend on the new monitor without restarting the whole tool, resize the overlay, recompute the scaling factor via Config.scale(), and log DisplayWatcher.describe(). The overlay must follow the game to the new monitor with the correct resolution, font size, and bbox scaling. If a clean hot-plug is not possible with dxcam (it binds its output to one device at creation, DXGI Desktop Duplication cannot run from two capture sessions at once), the restart-capture behaviour above is the accepted next best thing: record exactly what works and what does not in the REPORT.
-2. Add tests for item F: observe() returns False on the first observation (baseline) and on an unchanged size, returns True on a changed size, restarts is counted by on_changed(), scale() returns height / 1080, describe() contains the size, dpi, detections, and restarts. Add a test that restart_capture() closes the old backend and creates a new one (mock the backend if needed).
-3. Then do item G (sentence splitter hardening): extend the abbreviation list and decimal handling, add tests for Dr., Mr., Mrs., e.g., i.e., U.S., decimal commas, and numbers with commas (1,234). Keep the regex splitter as the default and Stanza available as a fallback in config.
-4. Then verify any P3 item recorded as PARTIAL in the state check, in the original P3 order (A, then B, then C, then D, then E), and finish it before moving on. Run the tests after each item. Do not start the next item while the previous one has failing tests.
-5. Reuse the P3 fixtures (h), (i), (j) if they already exist; create them only if they are missing. Do not regenerate the P1/P2 fixtures.
+## Baseline first
+Run python -m pytest -q. Expect 178 passed, 0 failed. Record the count.
+Do not change code until the baseline is green.
 
-## FINISH P3
-1. Run the full test suite: python -m pytest -q. Requirement: at least 120 tests total, all passing, no regression from the P2 108 tests.
-2. Rerun scripts/bench.py. Every latency number must be the median of at least 5 repeated runs, with min and max shown. Print the P2 vs P3 table per stage, cold vs warm, on the same 1920x1080 fixtures, plus a separate in-game ROI table (median/min/max) and a tiled-refresh table for fixture (j).
-3. Update PROJECT_CONTEXT.md section 10 with the P3 status and the new config keys, update README.md (tiled refresh, per-region ROI, downscaled diff, async pipeline, adaptive grouping, HUD toggle F9, hot-plug behaviour, new config keys), and append the P3 REPORT to REPORT.md in English.
-4. git add, commit, and push to main on https://github.com/TranDaiHiep2006/translate_wuwa. If the push fails, record the exact error in the REPORT and write the retry instructions in the README. Do not pretend the push succeeded.
+## A. Stale overlays never disappear (highest priority)
+Suspected root cause, VERIFY in code before fixing: P3 replaced the periodic
+full-frame OCR with the tiled refresh, so _merge_with_known_blocks in
+src/pipeline.py never receives a full-screen confirmation, and old blocks are
+kept forever (a block is removed only after two confirmations from a refresh
+that knows the whole screen).
+Fix the real mechanism, in this order of preference:
+  1. Make the tiled refresh also confirm absence: a tile that contains no text
+     confirms that the blocks inside it are gone, so the same two-confirmation
+     removal applies per tile.
+  2. If that is not reachable, add a time-based removal: a block that has not
+     been re-confirmed for more than 3 seconds is removed, and log the removal.
+Do not just clear all overlays on every frame (that would flicker).
+Regression test: build the scenario from real_3 (Terminal blocks, then a frame
+without them) and assert the Terminal blocks are gone after the refresh cycle.
+The test must fail on the P3 code and pass after the fix.
 
-## ACCEPTANCE CRITERIA FOR P3 (all must pass, same as the original P3 brief)
-- [ ] python -m pytest -q passes fully, no regression from the P2 108 tests.
-- [ ] A big screen change (fixture j) is refreshed in under 500 ms warm (median of 5 runs). If the target is not reached, the REPORT must state the real median number and the next bottleneck, and must NOT claim it.
-- [ ] The in-game ROI path median is under 300 ms warm (median of 5 runs), and the max over those 5 runs is reported. The P2 single best run of 143 ms must NOT be presented as the P3 result.
-- [ ] The diff stage median is under 15 ms.
-- [ ] The same dialogue groups into the same blocks at normal font and at 0.7x font.
-- [ ] The HUD toggle F9 shows and hides the HUD, and the HUD numbers match the bench StageTimings.
-- [ ] The display change is detected, the capture restarts cleanly on the new monitor without restarting the tool, and the overlay follows with the correct resolution, font, and bbox scaling.
-- [ ] Disconnect the network after the first model download: the tool still translates (truly offline).
-- [ ] No online API calls, no API key in code/config. No game memory reading, no injection, no DLL, no game file modification.
-- [ ] Code is pushed to https://github.com/TranDaiHiep2006/translate_wuwa (or the REPORT states the exact reason it could not be pushed + how to retry).
+## B. Dialogue is not translated (the main use case)
+Diagnose on real_2 before fixing. For that image, log every pipeline stage:
+how many lines the OCR found and their confidences, how many the filter kept
+and dropped and why, how the lines were grouped, whether the dialogue block
+reached the translator, and what the overlay received.
+Check these suspects in order: the debounce against the typing effect, the
+dialogue area being outside the ROI/per-region mapping, the confidence
+threshold on white text over a dark translucent dialogue box, the speaker
+grouping swallowing the line.
+Fix the real cause found by that diagnosis, not all suspects at once.
+Regression test: a fixture with the same layout (speaker name above, one
+dialogue line below, white text on a dark translucent box) must produce a
+Vietnamese overlay for the dialogue line.
 
-## REPORT (mandatory, return at the end, concise, real numbers, in English)
-- The state check from the first step: where P3 was resumed from, which items were DONE / PARTIAL / NOT STARTED, the pytest count at resume time.
-- Files created/changed in this resume + commit hash + GitHub commit link after pushing.
-- Baseline P2 numbers vs P3 numbers, per stage, cold vs warm, on the same 1920x1080 fixtures, every number as median of at least 5 runs with min/max. Separate tables for the in-game ROI path and for the tiled refresh on fixture (j). The ROI engine thread-count sweep table.
-- Conclusion: are the P3 targets met? If not, which stage is now the slowest, and what should the next phase optimize first?
-- 3 before/after examples: a big screen change refresh, a two-corner change, and the adaptive grouping at 0.7x font.
-- pytest result (number of tests passed/failed, total count).
-- What works and what does not for per-monitor hot-plug.
-- Bugs / remaining limitations + what is still missing before the real-game test.
-- Reply in English only in this chat, never Chinese. Paste the full English REPORT here, in English only.
+## C. Overlay style - white text on a semi-transparent background
+The user explicitly asked for this: the current fully opaque black background
+(text #FFD54F, background #000000, background_alpha 255) looks bad.
+Change the config defaults in config/config.yaml: text_color #FFFFFF,
+background_alpha 160 (semi-transparent), speaker color kept distinct from the
+body text but readable on a translucent background.
+Keep the old opaque look reachable by config only (background_alpha 255).
+Verify with scripts/render_overlay_demo.py and inspect the demo image.
+Update README.md section 6 with the new defaults.
+
+## D. Permanent on-screen noise must never be translated or overlaid
+Add an ignore-pattern list in config (new key, e.g. ignore_patterns) with
+regexes, and drop matching OCR lines before grouping:
+  User ID: \d+          (the game watermark, bottom-right, always on screen)
+  Activate Windows
+  Go to Settings to activate Windows
+A dropped line is never translated, never overlaid, never written to history.
+Add unit tests for each pattern, including "User ID: 906042256".
+
+## E. Do not translate short UI fragments, protect dates
+The garbage in real_3 comes from translating fragments: "MAX Ca ngoi Acent
+Hallowed reach Expration: 100%", "Tran That", "Comment", "Thang 26 7".
+  1. Generalise the UI-label rule: a block of 1-2 words with no sentence
+     structure is kept in English, not only the words in config/ui_labels.yaml.
+     The existing _is_ui_label check stays, this is an additional rule.
+  2. Date protection: "May 26" must never become "Thang 26 7". Extend the
+     number placeholder protection to month names, so a date is translated as
+     a whole ("26 thang 5") or kept as "May 26".
+Add tests with the exact offending strings from real_3.
+
+## F. Speed - measure on the real frames, then optimise only what is slow
+The user reports the speed is not good but sent no HUD numbers, so measure
+first. Add a persistent timing log: append one line per cycle to
+data/timings.log with diff/ocr/translate/total in ms and kept/dropped counts,
+so the next real-game test can send numbers instead of impressions. Keep the
+F9 HUD as it is.
+Measure the OCR + pipeline on the three real screenshots (median of 5 runs)
+and report the table. Optimise the slowest stage ONLY if it measures slower
+than the P3 fixture numbers (in-game ROI median 104.5 ms, tiled median
+478.3 ms). Do not optimise blindly.
+
+## Out of scope
+No new features. No engine change (Argos stays), no capture change (dxcam
+first, mss fallback), no GPU OCR, no real second-monitor test.
+
+## Finish
+Run the full suite: at least 186 passed (178 kept + at least 8 new), 0 failed.
+Update PROJECT_CONTEXT.md and README.md for every behaviour change.
+Append the P4 REPORT to REPORT.md in English and paste it in chat in English
+only, never Chinese. The report must contain: the baseline pytest count, the
+verified root cause of the stale overlays, the per-stage diagnosis of the
+missing dialogue translation, before/after evidence for each of A-E, the timing
+table on the real screenshots, the new tests, the files changed and the
+commits. Commit and push to main.
+
+## Acceptance criteria
+- Blocks from a previous screen are gone after the refresh cycle (real_3 case).
+- The dialogue fixture translates: a Vietnamese overlay appears over the line.
+- "User ID: 906042256", "Activate Windows" and "Go to Settings to activate
+  Windows" never appear as overlays and never enter the history file.
+- The exact strings "MAX Ca ngoi Acent Hallowed reach Expration: 100%",
+  "Tran That" and "Thang 26 7" no longer appear; "May 26" is handled correctly.
+- Overlay demo shows white text on a semi-transparent background.
+- data/timings.log exists and records per-cycle stage timings.
+- pytest passes fully with no regression from the 178 P3 tests.
+- The tool still translates offline and still reads only the screen (no game
+  memory, no injection, no DLL, no game file modification).

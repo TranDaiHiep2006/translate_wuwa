@@ -200,6 +200,147 @@ _INITIALS_CHAIN_RE = re.compile(r"(?:^|\s)(?:[A-Za-z]\.)+[A-Za-z]$")
 # a space and an upper-case letter (or the end of the text).
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?…])[\"')\]]*\s+")
 
+# The month names (in English). A date is protected as a whole, so the model
+# can never turn "May 26" into "Thang 26 7" (measured in the real game on
+# 2026-11-28: "May 26" became "Thang 26 7").
+MONTH_NAMES = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+_MONTH_ALTERNATION = "|".join(MONTH_NAMES)
+# A month followed by a day number: "May 26", "26 May", "May 26, 2026".
+# The day and the year are part of the same token, so the whole date is
+# protected and restored as one piece.
+_DATE_RE = re.compile(
+    rf"\b(?:{_MONTH_ALTERNATION})\s+\d{{1,2}}(?:\s*,\s*\d{{4}})?\b"
+    rf"|\b\d{{1,2}}\s+(?:{_MONTH_ALTERNATION})\b(?:\s*,?\s*\d{{4}})?",
+    re.IGNORECASE,
+)
+
+# The token that replaces a whole date.
+DATE_TOKEN = "XDATE{index}X"
+
+# A placeholder that the model mangled: it lost a letter of the token, but
+# the shape (X, some letters, the index, X) is still there. The real game
+# test of 2026-11-28 showed "XNUM7X" on the screen as "XNM7X".
+_MANGLED_TOKEN_RE = re.compile(r"\bX[A-Z]{1,3}(\d{1,3})X\b")
+
+# A block that is only a couple of words and carries no sentence structure is
+# a UI fragment (a menu entry, a button, a status line), not something that
+# should be translated. The real game showed "MAX Ca ngoi Acent Hallowed
+# reach Expration: 100%", "Tran That" and "Comment" - all of them are
+# fragments of the game UI that the OCR read badly.
+#
+# A fragment is:
+#   * a single word ("Comment"), or
+#   * two words that are both capitalised ("Tran That", "Rank 7"), or
+#   * a "label: value" line whose label is made of several words (the shape
+#     of a HUD status line).
+#
+# A lower-case word is the mark of a real sentence ("Hello world"), so such a
+# block is **not** a fragment and it is translated as usual.
+_FRAGMENT_MAX_WORDS = 2
+
+# The punctuation that ends a sentence inside a label ("before the storm
+# arrives. Reward" is part of a sentence, not a label).
+_SENTENCE_PUNCT_RE = re.compile(r"[.!?…]")
+
+
+def _letter_tokens(text: str) -> List[str]:
+    """Return the tokens of ``text`` that contain at least one letter.
+
+    The pure numbers are skipped: in "Rank 7" the "7" is the value, not a
+    word of the label.
+    """
+    return [token for token in text.split() if any(c.isalpha() for c in token)]
+
+
+def _is_capitalised(token: str) -> bool:
+    """Return True when the token starts with an upper-case letter."""
+    return token[:1].isupper()
+
+
+def is_ui_fragment(text: str) -> bool:
+    """Return True when ``text`` is a short UI fragment instead of a sentence.
+
+    A fragment has 1 or 2 words and no sentence structure (no sentence-ending
+    punctuation). It is kept in English instead of being translated, because
+    a mistranslated fragment ("Tran That") is worse than the original
+    English.
+
+    A **label with a value** whose label part is made of several words is a
+    fragment too: that is the shape of a HUD status line of the game (the
+    real game showed "MAX Ca ngoi Acent Hallowed reach Expration: 100%").
+
+    This is an **additional** rule: the known UI labels
+    (:mod:`src.speakers`) are still checked first and keep working.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+
+    # A real sentence is never a fragment.
+    if stripped.endswith((".", "!", "?", "…")):
+        return False
+
+    tokens = _letter_tokens(stripped)
+    if not tokens:
+        # Only numbers ("12000"): there is nothing to translate.
+        return False
+
+    # A "label: value" line. A label made of several words is a HUD status
+    # line (a list of buffs and their value), not a sentence.
+    #
+    # The head of the label must not hold a sentence of its own: a head with
+    # a full stop in it ("before the storm arrives. Reward") is part of a
+    # sentence, not a label.
+    if ":" in stripped:
+        head = stripped.split(":", 1)[0].strip()
+        head_tokens = _letter_tokens(head)
+        if head_tokens and len(head_tokens) > _FRAGMENT_MAX_WORDS:
+            if not _SENTENCE_PUNCT_RE.search(head):
+                return True
+
+    if len(tokens) > _FRAGMENT_MAX_WORDS:
+        return False
+
+    if len(tokens) == 1:
+        # A single word is always a label ("Comment", "Settings").
+        return True
+
+    # Two words: it is a fragment only when both of them are capitalised
+    # ("Tran That"). A lower-case word means a real sentence ("Hello
+    # world"), and that has to be translated.
+    return all(_is_capitalised(token) for token in tokens)
+
+
+def is_fragment_block(lines: Sequence[str]) -> bool:
+    """Return True when **every** line of a block is a UI fragment.
+
+    The real game test of 2026-11-28 produced the garbage "Tran That Thang
+    26 7 Rank 7 1": the grouping merged several unrelated UI rows (they
+    are far apart on the screen) into one block, and the model translated
+    the whole pile.
+
+    A block whose lines are **all** fragments carries no sentence at all, so
+    it is dropped: it is never translated and never drawn over the original
+    text. A block with at least one real sentence is translated as usual.
+    """
+    cleaned = [str(line).strip() for line in lines if str(line).strip()]
+    if not cleaned:
+        return False
+    return all(is_ui_fragment(line) for line in cleaned)
+
 
 @dataclass
 class Sentence:
@@ -276,6 +417,9 @@ class ProtectedText:
     text: str
     restore_map: Dict[str, str] = field(default_factory=dict)
     numbers: List[str] = field(default_factory=list)
+    # The index of every placeholder -> the original text. It is used when
+    # the model mangles the token itself (P4, item E).
+    index_map: Dict[int, str] = field(default_factory=dict)
 
     def restore(self, translated: str) -> str:
         """Put the original numbers back into ``translated``."""
@@ -285,7 +429,25 @@ class ProtectedText:
         # The longest token first, so "XNUM10X" is not eaten by "XNUM1X".
         for token in sorted(self.restore_map, key=len, reverse=True):
             result = result.replace(token, self.restore_map[token])
+        result = self._restore_mangled(result)
         return result
+
+    def _restore_mangled(self, translated: str) -> str:
+        """Put back the tokens that the model mangled.
+
+        The Argos model sometimes drops a letter of the placeholder: the
+        real game test of 2026-11-28 showed "XNUM7X" on the screen as
+        "XNM7X". The token is recognised by its shape (``X``, some
+        letters, the index, ``X``) and the original number is put back.
+        """
+        if not self.index_map:
+            return translated
+
+        def _replace(match: "re.Match[str]") -> str:
+            index = int(match.group(1))
+            return self.index_map.get(index, match.group(0))
+
+        return _MANGLED_TOKEN_RE.sub(_replace, translated)
 
 
 def protect_numbers(text: str) -> ProtectedText:
@@ -314,12 +476,54 @@ def protect_numbers(text: str) -> ProtectedText:
         text=_NUMBER_RE.sub(_replace, text),
         restore_map=restore_map,
         numbers=numbers,
+        index_map={index: raw for index, raw in enumerate(numbers)},
     )
 
 
 def digits_of(text: str) -> List[str]:
     """Return the digits of ``text`` in order, as separate strings."""
     return re.findall(r"\d+", text or "")
+
+
+def protect_dates(text: str) -> ProtectedText:
+    """Replace every date of ``text`` with a placeholder token.
+
+    A date ("May 26", "26 May 2026") is protected as a **whole**, so the
+    model never sees the month and the day separately. Without it the
+    Argos model translated "May 26" into "Thang 26 7" (the real game test of
+    2026-11-28): it moved the day into the month position and invented a
+    year.
+
+    The date is restored afterwards exactly as it was written, so the player
+    sees "May 26" (or, if the model kept the placeholder, "26 thang 5").
+    """
+    if not text:
+        return ProtectedText(text=text or "")
+
+    restore_map: Dict[str, str] = {}
+    counter = 0
+
+    def _replace(match: "re.Match[str]") -> str:
+        nonlocal counter
+        raw = match.group(0)
+        token = DATE_TOKEN.format(index=counter)
+        counter += 1
+        restore_map[token] = raw
+        return token
+
+    return ProtectedText(
+        text=_DATE_RE.sub(_replace, text),
+        restore_map=restore_map,
+        numbers=[],
+        index_map={index: raw for index, raw in enumerate(restore_map.values())},
+    )
+
+
+def has_date(text: str) -> bool:
+    """Return True when ``text`` contains a date."""
+    if not text:
+        return False
+    return bool(_DATE_RE.search(text))
 
 
 def _is_abbreviation_boundary(text: str, position: int) -> bool:

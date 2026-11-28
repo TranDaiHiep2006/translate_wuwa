@@ -199,8 +199,14 @@ thread, the UI thread only paints the overlay.
 | `translation.skip_ui_labels` | keep a menu header in English instead of translating it |
 | `capture.backend` | `auto` (dxcam first, mss as fallback), `dxcam` or `mss` |
 | `overlay.*` | font, colours, transparency of the overlay |
-| `overlay.background_alpha` | 255 = fully opaque, the English text is completely hidden |
+| `overlay.text_color` | the colour of the translated text (`#FFFFFF`) |
+| `overlay.speaker_color` | the colour of the speaker name (`#8CFF8C`) |
+| `overlay.background_alpha` | 160 = semi-transparent (the default), 255 = fully opaque |
 | `overlay.max_height_growth` | how much the box may grow vertically before the font is reduced |
+| `ignore_patterns` | the regular expressions of the text that is never translated |
+| `stale_timeout_ms` | a block that is not confirmed for this long is removed (3000) |
+| `timings_log_enabled` | append one line per cycle to the timing log (`true`) |
+| `timings_log_path` | the path of the timing log (`data/timings.log`) |
 
 ### ROI (P2)
 
@@ -259,6 +265,18 @@ placeholder before the translation and restored afterwards.
 | `hud.hotkey` | the hotkey that toggles the HUD (`F9`) |
 | `hud.history` | the number of cycles kept for the running median (10) |
 | `hud.font_size` | the font size of the HUD (scaled at runtime) |
+
+### P4
+
+| Key | Meaning |
+| --- | --- |
+| `ignore_patterns` | the regular expressions of the permanent on-screen noise |
+| `stale_timeout_ms` | a block that is not confirmed on the screen for this long is removed (3000) |
+| `timings_log_enabled` | append one line per cycle to the timing log (`true`) |
+| `timings_log_path` | the path of the timing log (`data/timings.log`) |
+| `overlay.text_color` | the colour of the translated text (`#FFFFFF`) |
+| `overlay.speaker_color` | the colour of the speaker name (`#8CFF8C`) |
+| `overlay.background_alpha` | 160 = semi-transparent (the default), 255 = fully opaque |
 
 ---
 
@@ -416,6 +434,86 @@ titles) and the decimal handling was added: `Dr.`, `Mr.`, `Mrs.`, `e.g.`,
 `i.e.`, `U.S.`, `3,5` and `1,234` are never split. The regex splitter stays
 the default and Stanza remains available as a fallback
 (`translation.sentence_splitter`).
+
+---
+
+## 6c. What P4 added
+
+P4 fixes the bugs of the **first real-game test** (2026-11-28). No new
+feature, only fixes.
+
+### The stale overlays disappear (item A)
+
+Two changes, both needed:
+
+**The scheduled refresh confirms the whole screen.** The refresh that runs
+every `roi_full_refresh_ms` (2 s) reads **every** tile of the screen, not
+only the changed ones. A tile without text is what confirms that the text
+that was in it is gone. A refresh that read only the changed tiles could
+never confirm an absence, so the old blocks were kept forever.
+
+**The refresh runs even when the screen did not change.** A static screen is
+exactly what follows a menu that closes, and the old code returned early on
+an unchanged frame - which skipped the refresh that would have removed the
+stale text.
+
+A block is removed after **two** confirmations (so the overlay never
+flickers) and, whatever happens, a block that has not been confirmed for
+`stale_timeout_ms` (3 s) is removed anyway. The removal is logged.
+
+### The dialogue is translated (item B)
+
+The debounce was keyed by the **bounding box** of the block. The box of a
+line that the game is still typing grows at every keystroke, so the timer
+was restarted every time and the dialogue was **never** translated. The
+debounce is now keyed by the **normalized text**, and a block whose debounce
+expires is translated even when the screen did not change in between.
+
+### The overlay style (item C)
+
+The text is **white** (`#FFFFFF`) on a **semi-transparent** background
+(`background_alpha: 160`), and the speaker keeps its own colour
+(`#8CFF8C`). The fully opaque look is still one config value away
+(`background_alpha: 255`).
+
+### The permanent noise is never translated (item D)
+
+`ignore_patterns` holds the regular expressions of the text that is not part
+of the game: the `User ID` watermark and the Windows activation watermark.
+A line that matches one of them is dropped **before the grouping**, so it
+is never translated, never drawn and never written to the history file.
+
+### The UI fragments and the dates (item E)
+
+A block of 1-2 words with no sentence structure is a **fragment** of the
+game UI: it is kept in English and it is **not** drawn over the original
+text (the overlay would hide the game to show the same English word). A
+block whose lines are all fragments is dropped entirely.
+
+A **date** is protected as a whole (`May 26` is one single token), so the
+model can never turn it into `Thang 26 7`. A placeholder that the model
+mangles (`XNUM7X` becomes `XNM7X`) is restored too.
+
+### The speed is measured (item F)
+
+One line per cycle is appended to `data/timings.log`:
+
+```
+2026-11-28 22:51:41 action=roi diff=8.70 ocr=14.90 filter=0.03 group=0.05 translate=0.00 total=27.20 kept=6 dropped=2 tiles=0/0
+```
+
+So the next real-game test can send **numbers** instead of an impression.
+`scripts/benchmark_real.py` prints the same numbers as a table.
+
+| Path on the real screenshots (2560x1600) | Median |
+| --- | --- |
+| A changed region (the in-game path) | **28 ms** |
+| The full frame | 339-590 ms |
+| The scheduled tiled refresh | 394-598 ms |
+
+The scheduled refresh used to cost **1850 ms**: the tiled read and the full
+read used a different ONNX thread count, so the eight recognition sessions
+were reloaded on every path switch. They now share one pool.
 
 ---
 

@@ -49,6 +49,32 @@ speaker_gap_ratio: 3.0
 # trusted and the reference 1080p values are used instead.
 adaptive_min_lines: 2
 
+# --- ignore patterns (P4, item D) ------------------------------------
+# The text that must NEVER be translated: it is not part of the game and
+# it is always on the screen. A line that matches one of these patterns is
+# dropped before the grouping, so it is never translated, never overlaid
+# and never written to the history file.
+#
+# The game watermark is in the bottom-right corner and the Windows
+# activation watermark is in the bottom-right corner too. Translating them
+# put a black box in the middle of the screen (the real game test of
+# 2026-11-28).
+#
+# These are regular expressions, matched case-insensitively against the
+# whole line. Add your own if the game adds a new permanent overlay.
+ignore_patterns:
+  - 'User ID:?\s*\d+'
+  - '^User ID\b.*'
+  - '^Activate Windows$'
+  - '^Go to Settings to activate Windows\.?$'
+
+# --- timing log (P4, item F) -----------------------------------------
+# One line per cycle is appended to this file with the stage timings and
+# the number of kept and dropped OCR lines, so the next real game test
+# can send numbers instead of an impression.
+timings_log_enabled: true
+timings_log_path: data/timings.log
+
 # --- ROI OCR (P2) ---------------------------------------------------------
 # Only the changed part of the screen is read by the OCR. This is the
 # biggest latency win: the OCR of a dialogue-only change drops from ~800 ms
@@ -73,6 +99,14 @@ roi_full_refresh_ms: 2000
 
 # ... or after this many frames, whichever comes first.
 roi_full_refresh_frames: 10
+
+# --- stale overlays (P4, item A) -------------------------------------
+# A block that has not been confirmed on the screen for this long is
+# removed and its overlay disappears. It is the safety net that makes sure
+# an overlay never stays on the screen forever (the real game test of
+# 2026-11-28 showed the Terminal blocks still on the screen during the
+# gameplay).
+stale_timeout_ms: 3000
 
 # --- per-region ROI (P3, item A) ---------------------------------------
 # The changed area is split into several disjoint rectangles instead of one
@@ -160,11 +194,17 @@ ocr_rec_intra_threads: 1
 overlay:
   font_family: "Segoe UI"
   font_size: 20          # reference size at 1080p height; scaled at runtime
-  text_color: "#FFD54F"
-  speaker_color: "#7FD8FF"
+  # The text is white (P4, item C): the user asked for white text on a
+  # semi-transparent background, the old yellow-on-black looked bad.
+  text_color: "#FFFFFF"
+  # The speaker stays in its own colour, but it is light enough to be read
+  # on a translucent background.
+  speaker_color: "#8CFF8C"
   background_color: "#000000"
-  # 255 = fully opaque, so the original English text is completely hidden.
-  background_alpha: 255
+  # 160 = semi-transparent: the Vietnamese text is drawn over the original
+  # English text without hiding the game completely. Set it back to 255 for
+  # the fully opaque look.
+  background_alpha: 160
   padding: 6
   margin: 10
   show_status: true     # show TRANSLATING / OFF in the screen corner

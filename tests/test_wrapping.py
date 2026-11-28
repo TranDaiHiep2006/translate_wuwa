@@ -102,7 +102,26 @@ def test_the_speaker_is_split_from_the_text() -> None:
     assert body == "Xin chào"
 
 
-def test_the_background_is_opaque_by_default() -> None:
-    """The overlay background hides the original text completely."""
+def test_the_background_is_semi_transparent_by_default() -> None:
+    """The overlay background is semi-transparent by default (P4, item C).
+
+    The user asked for white text on a semi-transparent background: the old
+    fully opaque black box hid the game. The opaque look stays reachable
+    through the configuration only.
+    """
     config = load_config()
+    assert config.overlay.background_alpha == 160
+
+
+def test_the_opaque_background_is_reachable_through_the_config() -> None:
+    """The fully opaque look is still one config value away."""
+    config = load_config()
+    config.overlay.background_alpha = 255
     assert config.overlay.background_alpha == 255
+
+
+def test_the_text_is_white_and_the_speaker_keeps_its_own_colour() -> None:
+    """The body text is white and the speaker is readable but distinct."""
+    config = load_config()
+    assert config.overlay.text_color == "#FFFFFF"
+    assert config.overlay.speaker_color != config.overlay.text_color

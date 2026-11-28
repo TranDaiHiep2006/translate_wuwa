@@ -464,6 +464,79 @@ def make_big_change_menu(path: Path) -> None:
     image.save(path)
 
 
+def make_p4_terminal(path: Path) -> None:
+    """(k-1) the Terminal menu screen of the real game test (P4, item A).
+
+    It holds the blocks that stayed on the screen during the gameplay in the
+    real game test of 2026-11-28: the "User ID: Team Resonator Bank"
+    watermark, the "Rank 7" label and the "May 26" date.
+
+    The text is drawn in the game style: a small font on a dark panel.
+    """
+    width, height = 1920, 1080
+    image = Image.new("RGB", (width, height), (18, 20, 26))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle([700, 200, 1220, 880], fill=(28, 32, 42), outline=(110, 120, 140))
+    draw.text((760, 240), "Terminal", font=load_font(30), fill=(255, 214, 102))
+    draw_lines(
+        draw,
+        [
+            ("User ID: Team Resonator Bank", (235, 235, 240)),
+            ("Rank 7", (255, 220, 120)),
+            ("May 26", (235, 235, 240)),
+            ("Comment", (200, 205, 215)),
+        ],
+        origin=(760, 330),
+        size=26,
+        spacing=24,
+    )
+    image.save(path)
+
+
+def make_p4_gameplay(path: Path) -> None:
+    """(k-2) the gameplay frame without the Terminal blocks (P4, item A).
+
+    It is the same scene as (k-1) with the Terminal panel closed: the
+    blocks of the panel are gone, so the pipeline has to remove them.
+    """
+    width, height = 1920, 1080
+    image = Image.new("RGB", (width, height), (18, 20, 26))
+    draw = ImageDraw.Draw(image)
+    draw.text((120, 200), "Jiyan", font=load_font(30), fill=(255, 214, 102))
+    draw_lines(
+        draw,
+        [
+            ("The Tacet Field is spreading across the northern plains.", (235, 235, 240)),
+        ],
+        origin=(120, 260),
+        size=28,
+        spacing=16,
+    )
+    image.save(path)
+
+
+def make_p4_dialogue(path: Path) -> None:
+    """(l) the dialogue of the real game test (P4, item B).
+
+    It is the layout of the real game: the speaker name above, one white
+    dialogue line below, both on a dark translucent box. The line is the
+    one the real game showed: "Hello, welcome to Jinzhou City."
+    """
+    width, height = 1920, 1080
+    image = Image.new("RGB", (width, height), (18, 20, 26))
+    draw = ImageDraw.Draw(image)
+    # The translucent dialogue box of the game.
+    draw.rectangle([200, 780, 1720, 940], fill=(32, 36, 46), outline=(90, 100, 120))
+    draw.text((240, 700), "Mulan", font=load_font(30), fill=(255, 214, 102))
+    draw.text(
+        (240, 810),
+        "Hello, welcome to Jinzhou City.",
+        font=load_font(28),
+        fill=(235, 235, 240),
+    )
+    image.save(path)
+
+
 def main() -> int:
     """Create all fixtures."""
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
@@ -482,6 +555,10 @@ def main() -> int:
     make_small_font(FIXTURE_DIR / "sample_i_small_font.png")
     make_big_change_base(FIXTURE_DIR / "sample_j_big_change_base.png")
     make_big_change_menu(FIXTURE_DIR / "sample_j_big_change.png")
+    # -- the P4 fixtures --------------------------------------------------
+    make_p4_terminal(FIXTURE_DIR / "sample_k_p4_terminal.png")
+    make_p4_gameplay(FIXTURE_DIR / "sample_k_p4_gameplay.png")
+    make_p4_dialogue(FIXTURE_DIR / "sample_l_p4_dialogue.png")
     for path in sorted(FIXTURE_DIR.glob("*.png")):
         print(f"created {path.name} ({Image.open(path).size})")
     return 0

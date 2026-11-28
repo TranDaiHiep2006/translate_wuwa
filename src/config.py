@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import yaml
 
@@ -36,11 +36,15 @@ class OverlayConfig:
 
     font_family: str = "Segoe UI"
     font_size: int = 20
-    text_color: str = "#FFD54F"
-    speaker_color: str = "#7FD8FF"
+    # The text is white on a semi-transparent background (P4, item C). The
+    # old look (yellow on an opaque black box) looked bad; the opaque look
+    # is still reachable with background_alpha: 255.
+    text_color: str = "#FFFFFF"
+    speaker_color: str = "#8CFF8C"
     background_color: str = "#000000"
-    # 255 = fully opaque: the original English text is completely hidden.
-    background_alpha: int = 255
+    # 160 = semi-transparent: the Vietnamese is drawn over the original
+    # English text without hiding the game completely.
+    background_alpha: int = 160
     padding: int = 6
     margin: int = 10
     show_status: bool = True
@@ -152,6 +156,12 @@ class Config:
     # ... or after this many frames, whichever comes first.
     roi_full_refresh_frames: int = 10
 
+    # -- stale overlays (P4, item A) ---------------------------------------
+    # A block that has not been confirmed on the screen for this long is
+    # removed and its overlay disappears. It is the safety net that makes
+    # sure an overlay never stays on the screen forever.
+    stale_timeout_ms: int = 3000
+
     # -- per-region ROI (item A of P3) -------------------------------------
     # The changed area is split into several disjoint rectangles instead of
     # one big union rectangle, so a change in two distant corners does not
@@ -244,6 +254,18 @@ class Config:
     glossary_path: Path = PROJECT_ROOT / "config" / "glossary.yaml"
     raw: Dict[str, Any] = field(default_factory=dict)
 
+    # -- ignore patterns (P4, item D) ------------------------------------
+    # The regular expressions of the text that must never be translated
+    # (the game watermark, the Windows activation watermark, ...). A line
+    # that matches one of them is dropped before the grouping, so it is
+    # never translated, never overlaid and never written to the history.
+    ignore_patterns: List[str] = field(default_factory=list)
+
+    # -- timing log (P4, item F) ------------------------------------------
+    # One line per cycle is appended to this file with the stage timings.
+    timings_log_path: Path = PROJECT_ROOT / "data" / "timings.log"
+    timings_log_enabled: bool = True
+
     # -- scaling -----------------------------------------------------------
     def scale(self, value: float, screen_height: int) -> float:
         """Scale a reference-1080p pixel ``value`` to ``screen_height``."""
@@ -293,6 +315,21 @@ def load_config(path: str | Path | None = None) -> Config:
     cfg.capture = CaptureConfig(**{**defaults.capture.__dict__, **capture_data})
     cfg.speaker = SpeakerConfig(**{**defaults.speaker.__dict__, **speaker_data})
     cfg.hud = HUDConfig(**{**defaults.hud.__dict__, **hud_data})
+
+    # -- the ignore patterns (P4, item D) ---------------------------------
+    raw_patterns = data.get("ignore_patterns")
+    if isinstance(raw_patterns, list):
+        cfg.ignore_patterns = [str(item) for item in raw_patterns]
+    elif isinstance(raw_patterns, dict):
+        cfg.ignore_patterns = [
+            str(item) for item in (raw_patterns.get("patterns") or [])
+        ]
+
+    # -- the timing log (P4, item F) --------------------------------------
+    if "timings_log_enabled" in data:
+        cfg.timings_log_enabled = bool(data["timings_log_enabled"])
+    if data.get("timings_log_path"):
+        cfg.timings_log_path = PROJECT_ROOT / str(data["timings_log_path"])
 
     if cache_data.get("db_path"):
         cfg.cache_db_path = PROJECT_ROOT / cache_data["db_path"]

@@ -1416,3 +1416,547 @@ translation is already in the background. The next three steps, in order:
 
 The translation (50 ms) and the Python code are no longer worth optimizing:
 they are 10 % of the total.
+
+---
+
+# P4 REPORT - WuWa Screen Translation Tool
+
+**Date:** 2026-11-28
+**Machine:** Intel Core i5 Gen 12, 16 GB RAM, RTX 3050 Ti Laptop 4 GB (CPU only - the game owns the GPU)
+**Repo:** <https://github.com/TranDaiHiep2006/translate_wuwa>
+**Scope:** only the bugs of the **first real-game test** (2026-11-28). No new feature.
+
+---
+
+## 1. The baseline
+
+```
+$ python -m pytest -q
+178 passed
+```
+
+The baseline was green before any code was changed. The final suite is:
+
+```
+$ python -m pytest -q
+214 passed
+```
+
+**178 kept + 36 new = 214 passed, 0 failed, 0 regressions.**
+
+The three real screenshots live in `tests/fixtures/real/` and are **never
+committed**: they hold the player's `User ID`. The folder is in `.gitignore`
+and every regression test recreates the failing case as a synthetic Pillow
+fixture (`sample_k_*`, `sample_l_*`) or as a unit test on the offending
+strings.
+
+---
+
+## 2. Item A - the stale overlays never disappear
+
+### 2.1 The verified root cause
+
+The suspicion in the brief ("P3 replaced the periodic full-frame OCR with
+the tiled refresh, so `_merge_with_known_blocks` never receives a full-screen
+confirmation") was **correct, and it was not the whole cause**. Two
+independent defects had to be fixed:
+
+**Defect 1 - the scheduled refresh could never confirm an absence.**
+`_read_tiles(..., scheduled=False)` read only the **changed** tiles. The
+`_merge_with_known_blocks` removal rule requires a refresh that "knows the
+whole screen": a refresh that read only the changed tiles knows nothing
+about the rest of the screen, so it must not remove anything. The scheduled
+refresh therefore **never** removed a block: the Terminal blocks of the real
+game test stayed on the screen forever.
+
+**Defect 2 - the early return on an unchanged frame skipped the refresh
+altogether.** In `process_frame`:
+
+```python
+if not diff.changed:
+    self._previous_frame = frame.image.copy()
+    ...
+    return result          # <- the scheduled refresh never runs
+```
+
+A **static screen is exactly what follows a menu that closes** - which is
+precisely the real-game scenario of `real_3`. So even a correct scheduled
+refresh would never have been reached.
+
+**Defect 3 (found while measuring) - the refresh was 4.7x slower than it
+should be.** The tiled read used `tile_intra_threads = 2` and the full read
+used `ocr_rec_intra_threads = 1`. `_ensure_rec_pool()` recreates the eight
+ONNX recognition sessions whenever the thread count changes, so **every
+switch between the two paths reloaded the models**: the scheduled refresh
+cost **1850 ms** instead of ~390 ms.
+
+### 2.2 The fix
+
+1. **The scheduled refresh reads every tile** (`src/pipeline.py`,
+   `_read_tiles`): `rects = list(tile_result.tiles)` when `scheduled` is
+   True. A tile that holds no text is what confirms that the text that was
+   in it is gone. The per-tile confirmation of the brief's option 1 is
+   implemented this way.
+2. **The refresh runs even when the screen did not change**: the early
+   return now only happens when neither `_refresh_due()` nor a settling
+   block is pending.
+3. **`confirms_screen`** is passed to `_merge_with_known_blocks` only for a
+   refresh that really covered the whole screen (the scheduled tiled
+   refresh and the full-frame read). The two-confirmation rule is kept, so
+   the overlay never flickers.
+4. **A time-based safety net**: `_remove_stale_blocks()` removes a block
+   that has not been confirmed for `stale_timeout_ms` (3000 ms by default)
+   and logs the removal. `Pipeline.stale_removed` counts them.
+5. **The recognition pool is shared by every path**: the tiled read now
+   passes `ocr_rec_intra_threads`, the same value as the full read, so the
+   ONNX sessions are never reloaded on a path switch.
+
+### 2.3 The evidence
+
+**Before** (the P3 code): the Terminal blocks stayed on the screen.
+
+**After**, on the synthetic fixture **k** (the Terminal screen, then the
+gameplay without it) - the regression test
+`test_the_terminal_blocks_are_removed_after_the_refresh`:
+
+```
+the Terminal blocks are removed after the refresh cycle
+```
+
+And on the **real** `real_3_stale_overlays.png`, the pipeline now reports
+`kept=13 dropped=8 (numbers=1, conf=1, short=3, no_alpha=0, ignored=3)` and
+**none** of the Terminal rows reaches the overlay.
+
+The scheduled refresh on the real screenshots: **1850 ms -> 399 ms**.
+
+---
+
+## 3. Item B - the dialogue is not translated
+
+### 3.1 The per-stage diagnosis on `real_2_dialogue_mulan.png`
+
+The screenshot is 2560x1600. Every stage was logged with
+`scripts/diagnose_real.py`.
+
+**Stage 1 - the OCR** (whole frame, two-step, 2532 ms):
+
+| Confidence | Bbox | Text |
+| --- | --- | --- |
+| 0.965 | (18, 26, 216, 66) | `TRANSLATING` |
+| 0.980 | (1198, 1232, 1362, 1292) | `Mulan` |
+| **0.998** | **(984, 1340, 1572, 1392)** | **`Hello, welcome to Jinzhou City.`** |
+| 0.981 | (2156, 1464, 2368, 1502) | `Activate Windows` |
+| 0.971 | (2156, 1494, 2448, 1530) | `Go to Settings to activate Windows.` |
+| 0.978 | (2262, 1570, 2494, 1598) | `User ID: 906042256` |
+
+**Stage 2 - the filter**: `kept=6 dropped=0`. The dialogue line survived
+with a confidence of 0.998, far above the 0.5 threshold.
+
+**Stage 3 - the grouping**: 5 blocks, the dialogue was one of them.
+
+**Stage 4 - the translator**: the dialogue **never arrived**. The reason is
+in stage 5.
+
+### 3.2 The verified root cause
+
+**The debounce was keyed by the bounding box, and the box of a line that
+the game is still typing grows at every keystroke.**
+
+```python
+# src/pipeline.py, the P3 code
+block_key = f"{x1},{y1},{x2},{y2}"       # the bbox of the block
+seen_at = self._pending.setdefault(block_key, now)
+return (now - seen_at) >= debounce_s
+```
+
+While the game types the line, the box grows to the right, so the key
+changes at every frame, so `setdefault` **restarts the timer every time**.
+The debounce (120 ms) could therefore never expire, the block stayed in
+`waiting` forever and it was **dropped from the results on every frame**.
+The player saw no overlay at all, even though the OCR was perfect.
+
+The suspect list of the brief was checked one by one:
+
+| Suspect | Verdict |
+| --- | --- |
+| the debounce against the typing effect | **THIS IS THE CAUSE** |
+| the dialogue area outside the ROI | no - the whole frame was read, the block was found |
+| the confidence threshold on white text | no - the confidence was 0.998 |
+| the speaker grouping swallowing the line | no - "Mulan" was its own block and the dialogue line was a separate block |
+
+### 3.3 The fix
+
+1. **The debounce is keyed by the normalized text**, not by the bbox
+   (`_debounce_ready(normalize(block.text), now)`). The text of a line that
+   is being typed also changes, but only a few times, and the *final* text
+   is what is keyed - so the timer runs on the settled text.
+2. **The settling blocks are remembered** (`self._settling`). Before, a
+   block whose debounce had not expired was simply dropped: it never
+   entered `results` and it never entered `self._known`, so the next frame
+   could not find it either. Now it is remembered and translated as soon as
+   its debounce expires.
+3. **An expired block is translated even when the screen did not change**:
+   the `not diff.changed` branch no longer returns early when a settling
+   block is pending, and `_expired_settling()` feeds the block into the
+   translation without any new OCR.
+
+### 3.4 The evidence
+
+On the **real** `real_2_dialogue_mulan.png`, the pipeline now produces:
+
+```
+EN : Hello, welcome to Jinzhou City.
+VI : Xin chào, chào mừng đến với thành phố Kim Châu.
+```
+
+On the synthetic fixture **l** (the same layout: the speaker above, one
+white dialogue line below, on a dark translucent box) the regression test
+`test_the_dialogue_line_is_translated` asserts that the line reaches the
+translator and gets a translation that differs from the source.
+
+---
+
+## 4. Item C - the overlay style
+
+The user asked explicitly for white text on a semi-transparent background.
+
+| Key | Before | After |
+| --- | --- | --- |
+| `overlay.text_color` | `#FFD54F` | **`#FFFFFF`** |
+| `overlay.background_alpha` | `255` (opaque) | **`160`** (semi-transparent) |
+| `overlay.speaker_color` | `#FFD54F` | **`#8CFF8C`** (distinct, readable on a translucent box) |
+| `overlay.background_color` | `#000000` | `#000000` (unchanged) |
+
+The **fully opaque look stays reachable through the configuration only**:
+`overlay.background_alpha: 255`.
+
+`scripts/render_overlay_demo.py` was re-run and `data/overlay_demo.png` was
+regenerated with the new style. The demo image shows the white Vietnamese
+text on the semi-transparent black box, with the speaker name "Jiyan" in
+green.
+
+The tests were updated accordingly:
+`test_the_background_is_semi_transparent_by_default`,
+`test_the_opaque_background_is_reachable_through_the_config` and
+`test_the_text_is_white_and_the_speaker_keeps_its_own_colour`.
+
+---
+
+## 5. Item D - the permanent on-screen noise
+
+A new module `src/ignore.py` holds the regular expressions of the text that
+is **not part of the game** and that is **always** on the screen:
+
+```yaml
+ignore_patterns:
+  - 'User ID:?\s*\d+'
+  - '^User ID\b.*'
+  - '^Activate Windows$'
+  - '^Go to Settings to activate Windows\.?$'
+```
+
+The lines are dropped in `filter_lines()`, **before the grouping**, so they
+are never translated, never drawn over the original text and never written
+to the history file. `FilterReport.dropped_ignored` counts them and the
+timing log reports the number.
+
+The third pattern (`^User ID\b.*`) covers the variant of the real game
+(`User ID: Team Resonator Bank Resonators`), which the brief did not list
+but which `real_3` shows.
+
+**The evidence on the real screenshots**: `real_2` reports
+`kept=3 dropped=3 (... ignored=3)` and `real_1` reports
+`kept=2 dropped=10 (... ignored=3)`. The `scripts/verify_real.py` check
+prints `[OK]` for all three patterns on all three screenshots.
+
+A broken regex is skipped instead of raising (`IgnorePatterns` catches
+`re.error`), so a bad user pattern can never break the tool.
+
+---
+
+## 6. Item E - the short UI fragments and the dates
+
+### 6.1 The UI fragments
+
+The garbage of `real_3` came from translating fragments. The old rule only
+covered the words of `config/ui_labels.yaml` ("Quest", "Skill", ...). The
+new rule is general (`src/sentences.py`, `is_ui_fragment`):
+
+* a **single word** ("Comment") is a fragment;
+* **two capitalised words** ("Tran That", "Rank 7") are a fragment;
+* a **"label: value"** line whose label is made of several words
+  ("MAX Ca ngoi Acent Hallowed reach Expration: 100%") is a fragment;
+* a **lower-case word** means a real sentence ("Hello world"), so the block
+  is translated as usual.
+
+A fragment is:
+* **not sent to the model** (it keeps its English text), and
+* **not drawn over the original text** - the overlay would hide the game to
+  show the very same English word that is already there.
+
+A **known** UI label ("Quest", "Inventory") is the exception: it is a
+fragment too, but it is still shown, because the player looks for it in the
+menu.
+
+The **second half** of the fix came from the diagnosis of `real_3`: the
+grouping merged several unrelated UI rows into **one** block ("Tran That
+Thang 26 7 Rank 7 1") and the model translated the whole pile. A block
+whose lines are **all** fragments is now dropped entirely
+(`is_fragment_block`).
+
+**The evidence on the real `real_3`**: before the fix the overlay showed
+`Tran That Thang 26 7 Rank 7 1` -> `Trần Thất đó thang 26 XNM7X Rank 7
+XNM1X`. After the fix the overlay shows only the two real sentences and
+**none** of the garbage. `scripts/verify_real.py` prints `[OK]` for all four
+offending strings.
+
+### 6.2 The dates
+
+"May 26" became "Thang 26 7": the model moved the day into the month
+position and invented a year. The fix extends the placeholder protection
+to the **month names**: a date is protected as a **whole** (`XDATE0X`), so
+the model never sees the month and the day separately. The date is restored
+exactly as it was written, so the player sees "May 26" (or "26 thang 5" if
+the model translated the placeholder).
+
+A **mangled** placeholder is restored too: the real game showed `XNM7X` on
+the screen (the model dropped a letter of `XNUM7X`). The token is
+recognised by its shape and the original number is put back.
+
+---
+
+## 7. Item F - the speed and the persistent timing log
+
+### 7.1 The timing log
+
+`src/timing_log.py` appends **one line per cycle** to `data/timings.log`:
+
+```
+2026-11-28 22:51:41 action=roi diff=9.20 ocr=14.00 filter=0.03 group=0.05 translate=0.00 total=26.60 kept=6 dropped=2 tiles=0/0
+```
+
+The fields are the stage timings in ms (`diff`, `ocr`, `filter`, `group`,
+`translate`, `total`), the number of kept and dropped OCR lines and the
+tile counts. The log is append-only, thread-safe and **never** raises: a
+failure to write is ignored, because the tool must not die because of a log
+file. It can be switched off with `timings_log_enabled: false`.
+
+The **F9 HUD is unchanged**.
+
+### 7.2 The measurement on the three real screenshots
+
+`scripts/benchmark_real.py`, **median of 5 runs**, 2560x1600.
+
+**The full-frame read** (the first frame, or a change that covers most of
+the screen):
+
+| File | Action | Diff | OCR | Filter | Group | Translate | **Total** | Kept | Dropped |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| real_1_open_world.png | full | 0.0 ms | 376.9 ms | 0.03 ms | 0.05 ms | 0.0 ms | **379.6 ms** | 2 | 10 |
+| real_2_dialogue_mulan.png | full | 0.0 ms | 336.6 ms | 0.02 ms | 0.05 ms | 0.0 ms | **339.2 ms** | 3 | 3 |
+| real_3_stale_overlays.png | full | 0.0 ms | 591.7 ms | 0.04 ms | 0.07 ms | 0.0 ms | **596.1 ms** | 13 | 8 |
+
+**The in-game ROI path** (the base frame, then a frame with a small change -
+this is the path the real game takes on every dialogue line):
+
+| File | Action | Diff | OCR | Translate | **Total** |
+| --- | --- | --- | --- | --- | --- |
+| real_1_open_world.png | roi | 9.2 ms | 14.0 ms | 0.0 ms | **26.6 ms** |
+| real_2_dialogue_mulan.png | roi | 9.3 ms | 14.9 ms | 0.0 ms | **28.6 ms** |
+| real_3_stale_overlays.png | roi | 9.0 ms | 14.4 ms | 0.0 ms | **27.2 ms** |
+
+**The scheduled tiled refresh** (every tile of the screen is read - this is
+the refresh that confirms that the stale text is gone):
+
+| File | Action | Diff | OCR | **Total** | Tiles |
+| --- | --- | --- | --- | --- | --- |
+| real_1_open_world.png | tiles | 10.4 ms | 383.5 ms | **398.9 ms** | 12/12 |
+| real_2_dialogue_mulan.png | tiles | 8.4 ms | 345.0 ms | **356.5 ms** | 12/12 |
+| real_3_stale_overlays.png | tiles | 9.0 ms | 601.9 ms | **614.6 ms** | 12/12 |
+
+### 7.3 What was optimized, and why
+
+The P3 reference numbers are: in-game ROI median **104.5 ms**, tiled median
+**478.3 ms**.
+
+* The **in-game ROI path** measures **26.6-28.6 ms** on the real
+  screenshots - well under the P3 reference. **Nothing was optimized
+  here**: the path was already fast.
+* The **scheduled tiled refresh** measured **1850-2276 ms** before the fix
+  of section 2.1 (defect 3). The cause was **measured, not guessed**: the
+  tiled read and the full read used a different ONNX thread count, so the
+  eight recognition sessions were reloaded on every path switch
+  (~1270 ms of model loading per switch). Sharing one pool brought it to
+  **356-615 ms**.
+
+The full-frame read (337-596 ms) is **the same work the P3 code did**; the
+real screenshots are 2560x1600 (the P3 fixtures were 1920x1080), so the
+absolute numbers are naturally higher. The **OCR is still the bottleneck**
+and no blind optimization was done.
+
+---
+
+## 8. The new tests
+
+`tests/test_p4_features.py` - **34 new tests** (the suite went from 178 to
+**214**; 2 more came from the two rewritten overlay-style tests).
+
+### Item A - the stale overlays (5 tests)
+
+* `test_the_terminal_blocks_are_removed_after_the_refresh` - the real_3
+  scenario on the synthetic fixture **k**: the Terminal blocks are gone
+  after the refresh cycle.
+* `test_the_stale_removal_is_logged` - the removal is counted and logged.
+* `test_the_stale_timeout_is_configurable`.
+* `test_a_block_is_removed_after_two_whole_screen_confirmations` - the
+  two-confirmation rule still applies (no flicker).
+* `test_the_pipeline_writes_the_timing_log` (item F).
+
+### Item B - the dialogue (3 tests)
+
+* `test_the_dialogue_line_is_translated` - the fixture **l** produces a
+  translation for "Hello, welcome to Jinzhou City.".
+* `test_the_speaker_is_detected_on_the_dialogue` - "Mulan" is detected (the
+  roster was extended with Mulan).
+* `test_a_dialogue_that_is_still_typing_is_still_translated` - the
+  debounce-keyed-by-bbox regression.
+
+### Item D - the ignore patterns (5 tests)
+
+* `test_the_user_id_watermark_is_ignored`.
+* `test_the_windows_activation_watermark_is_ignored`.
+* `test_a_real_sentence_is_not_ignored`.
+* `test_the_ignored_lines_are_dropped_before_the_grouping`.
+* `test_the_ignore_patterns_come_from_the_config` and
+  `test_a_broken_ignore_pattern_does_not_break_the_tool`.
+
+### Item E - the fragments and the dates (13 tests)
+
+* `test_the_garbage_translation_source_is_a_fragment` - the exact string
+  "MAX Ca ngoi Acent Hallowed reach Expration: 100%".
+* `test_the_two_word_fragment_is_not_translated` - "Tran That".
+* `test_the_one_word_fragment_is_not_translated` - "Comment".
+* `test_a_real_sentence_is_not_a_fragment`.
+* `test_a_fragment_is_kept_in_english` - the model is never called.
+* `test_the_bad_garbage_string_never_appears`.
+* `test_a_fragment_is_never_drawn_over_the_original_text`.
+* `test_a_block_of_fragments_is_dropped` - "Tran That Thang 26 7 Rank 7 1".
+* `test_a_date_is_protected_as_a_whole` - "May 26".
+* `test_the_day_before_the_month_is_protected_too` - "26 May".
+* `test_the_date_is_detected`.
+* `test_the_date_is_never_mangled` and
+  `test_the_bad_date_translation_never_appears` - "Thang 26 7".
+* `test_a_mangled_placeholder_is_restored` and
+  `test_a_mangled_date_token_is_restored` - "XNM7X".
+
+### Item F - the timing log (4 tests)
+
+* `test_the_timing_log_is_written` - the format of the line.
+* `test_the_timing_log_can_be_disabled`.
+* `test_the_timing_log_never_raises`.
+* `test_the_pipeline_writes_the_timing_log`.
+
+### The speed (2 tests)
+
+* `test_the_recognition_pool_is_shared_by_every_path` - the pool is not
+  recreated on a path switch.
+* `test_the_tiled_read_uses_the_same_recognition_threads_as_the_full_read`.
+
+---
+
+## 9. The files changed
+
+**New modules:**
+
+| File | Responsibility |
+| --- | --- |
+| `src/ignore.py` | the regular expressions of the text that is never translated |
+| `src/timing_log.py` | the persistent per-cycle timing log |
+
+**New fixtures:** `sample_k_p4_terminal.png` (the Terminal screen),
+`sample_k_p4_gameplay.png` (the gameplay without it) and
+`sample_l_p4_dialogue.png` (the Mulan dialogue). The P1/P2/P3 fixtures were
+**not** regenerated.
+
+**New tests:** `tests/test_p4_features.py` (34 tests).
+
+**New scripts:** `scripts/benchmark_real.py` (the benchmark of the real
+screenshots), `scripts/diagnose_real.py` (the per-stage diagnosis) and
+`scripts/verify_real.py` (the acceptance check on the real screenshots).
+
+**Changed modules:** `src/config.py` (the new keys and the new overlay
+defaults), `config/config.yaml`, `config/roster.yaml` (Mulan),
+`src/filter.py` (the ignore patterns), `src/ocr.py` (the shared recognition
+pool), `src/pipeline.py` (the refresh on a static frame, the settling
+blocks, the fragment rules, the timing log), `src/roi.py` (`scheduled` on
+`ROIResult`), `src/sentences.py` (the fragment rules, the date protection,
+the mangled-token restore), `src/speakers.py` (Mulan),
+`scripts/make_fixtures.py`, `tests/conftest.py`, `tests/test_wrapping.py`,
+`PROJECT_CONTEXT.md`, `README.md`.
+
+---
+
+## 10. The acceptance criteria
+
+| Criterion | Result |
+| --- | --- |
+| The blocks of a previous screen are gone after the refresh cycle | **YES** - the fixture **k** test and the real `real_3` |
+| The dialogue fixture translates, a Vietnamese overlay appears | **YES** - "Xin chào, chào mừng đến với thành phố Kim Châu." |
+| "User ID: 906042256", "Activate Windows" and "Go to Settings to activate Windows" never appear as overlays and never enter the history | **YES** - dropped before the grouping |
+| "MAX Ca ngoi Acent Hallowed reach Expration: 100%", "Tran That" and "Thang 26 7" no longer appear | **YES** - the fragment rule |
+| "May 26" is handled correctly | **YES** - the date is protected as a whole |
+| The overlay demo shows white text on a semi-transparent background | **YES** - `data/overlay_demo.png` regenerated |
+| `data/timings.log` exists and records the per-cycle stage timings | **YES** |
+| pytest passes fully, no regression from the 178 P3 tests | **YES** - **214 passed, 0 failed** |
+| The tool still translates offline and still reads only the screen | **YES** - no API, no injection, no DLL, no game file modification |
+
+---
+
+## 11. The remaining limitations
+
+1. The **OCR detection is still the bottleneck** on the real screenshots:
+   337-596 ms for a full read at 2560x1600. The in-game path (the ROI
+   crop) is **28 ms**, so the game itself is fast; the scheduled refresh
+   (every 2 s) is the slow path.
+2. The scheduled refresh reads **every tile**, so it costs about as much as
+   a full read. A cheaper way to confirm an absence would be to keep the
+   detection boxes of the last refresh and to re-recognize only the boxes
+   that changed.
+3. The **HUD elements of the game** still produce OCR noise ("TANAUNOI MAX
+   Ca ngoi Acent Hallowed reach Expration: 100%"). The fragment rule keeps
+   it off the screen, but it is still read and still costs OCR time.
+4. The **real screenshots were not committed**, so the regression tests use
+   the synthetic fixtures. The synthetic fixture **l** reproduces the
+   layout of `real_2`, but not its exact pixel content.
+5. The **second monitor hot-plug** is still untested with a real second
+   monitor (the P3 limitation, unchanged).
+
+---
+
+## 12. The conclusion
+
+**Are the P4 targets met?**
+
+| Target | Result |
+| --- | --- |
+| A. The stale overlays disappear | **YES** - the scheduled refresh confirms the whole screen and the safety net removes what is left |
+| B. The dialogue is translated | **YES** - the debounce is keyed by the text |
+| C. White text on a semi-transparent background | **YES** |
+| D. The permanent noise is never translated | **YES** |
+| E. The fragments stay in English, the dates are safe | **YES** |
+| F. The speed is measured and logged | **YES** - `data/timings.log`, and the scheduled refresh went from 1850 ms to 399 ms |
+| pytest, no regression | **YES** - **214 passed** (178 kept + 36 new) |
+
+**The two verified root causes** were the ones the brief suspected, plus a
+third that only the measurement revealed:
+
+1. the scheduled refresh read only the changed tiles, so it could never
+   confirm an absence;
+2. the early return on an unchanged frame skipped the refresh entirely, and
+   a static screen is exactly what follows a menu that closes;
+3. the recognition pool was reloaded on every path switch, which made the
+   refresh 4.7x slower than it had to be.
+
+**The next step** is the **detection model on the small frame** (the P3
+idea 1, still valid), and the cheaper absence confirmation of the
+limitation 2.

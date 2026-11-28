@@ -32,5 +32,14 @@ data/calib_*
 data/check_*
 data/bench_*
 
+# Real game screenshots (P4). They contain the player's User ID, so they
+# stay on this machine and are NEVER committed.
+tests/fixtures/real/
+
 # Logs
 *.log
+
+# The P4 timing log is kept in git: it is the evidence that the tool
+# measures its own stages. It is small (one line per cycle) and it is
+# truncated by hand when it grows too big.
+!data/timings.log

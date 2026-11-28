@@ -31,6 +31,7 @@ from .config import Config
 from .filter import FilterReport, filter_lines
 from .glossary import Glossary
 from .grouping import TextBlock, adaptive_gaps, build_blocks
+from .ignore import IgnorePatterns
 from .ocr import OCREngine, OCRLine
 from .roi import (
     ROI_CROP,
@@ -52,12 +53,16 @@ from .roi import (
 from .sentences import (
     ProtectedText,
     Sentence,
+    is_fragment_block,
+    is_ui_fragment,
     join_sentences,
+    protect_dates,
     protect_numbers,
     restore_numbers,
     split_sentences,
 )
 from .speakers import DEFAULT_VOCABULARY, SpeakerVocabulary
+from .timing_log import TimingLog
 from .translator import BaseEngine
 
 logger = logging.getLogger(__name__)
@@ -170,9 +175,21 @@ class Translator:
 
     # -- helpers -----------------------------------------------------------
     def _protect(self, text: str) -> Tuple[str, ProtectedText, Dict[str, str]]:
-        """Glossary-protect the text and then protect its numbers."""
-        protected_text, restore_map = self.glossary.protect(text)
+        """Protect the text before it reaches the model.
+
+        The order matters: the **dates** are protected first (a date is a
+        whole thing: "May 26" must never become "Thang 26 7"), then the
+        glossary, then the numbers. The restore map holds the glossary
+        tokens **and** the date tokens, so one restore puts everything back.
+        """
+        dates = protect_dates(text)
+        protected_text, glossary_map = self.glossary.protect(dates.text)
         numbers = protect_numbers(protected_text)
+        restore_map = dict(glossary_map)
+        restore_map.update(dates.restore_map)
+        # The index map holds the date and the number of every placeholder,
+        # so a token that the model mangled ("XNM7X") can be restored too.
+        numbers.index_map.update(dates.index_map)
         return numbers.text, numbers, restore_map
 
     def _restore(
@@ -213,6 +230,52 @@ class Translator:
             return False
         return self.vocabulary.is_ui_label(stripped)
 
+    def _is_ui_fragment(self, text: str) -> bool:
+        """Return True when the whole text is a short UI fragment.
+
+        P4 (item E): a block of 1-2 words with no sentence structure is a
+        fragment of the game UI, not something that should be translated.
+        The real game test of 2026-11-28 produced the garbage translations
+        "MAX Ca ngoi Acent Hallowed reach Expration: 100%", "Tran That"
+        and "Comment" from exactly such fragments.
+
+        This is an **additional** rule: the known UI labels
+        (:meth:`_is_ui_label`) still work, they are just one of the ways a
+        fragment is recognised.
+        """
+        if not self.skip_ui_labels:
+            return False
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if self.vocabulary.is_ui_label(stripped):
+            return True
+        return is_ui_fragment(stripped)
+
+    def is_fragment(self, text: str) -> bool:
+        """Return True when the whole text is a short UI fragment.
+
+        The public form of :meth:`_is_ui_fragment`, so the pipeline can
+        leave a fragment out of the overlay (P4, item E).
+        """
+        return self._is_ui_fragment(text)
+
+    def is_known_label(self, text: str) -> bool:
+        """Return True when the text is one of the known UI labels.
+
+        A known label ("Quest", "Skill", "Inventory", ...) is a menu header:
+        it is kept in English, but it is still shown, because the player
+        looks for the original name in the menu. An **unknown** fragment
+        ("Tran That", "Comment") is garbage that the OCR read badly: it is
+        not shown at all.
+        """
+        if not self.skip_ui_labels:
+            return False
+        stripped = (text or "").strip()
+        if not stripped:
+            return False
+        return self.vocabulary.is_ui_label(stripped)
+
     def clear_sentence_cache(self) -> None:
         """Forget the sentence translations of the current batch."""
         self._sentence_cache = {}
@@ -242,9 +305,10 @@ class Translator:
             else:
                 pending.append((index, texts[index]))
 
-        # A block that is only a UI label is not translated at all.
+        # A block that is only a UI label or a short UI fragment is not
+        # translated at all (P4, item E).
         for index, text in list(pending):
-            if self._is_ui_label(text):
+            if self._is_ui_fragment(text):
                 results[index] = text
                 pending.remove((index, text))
                 self.cache.set(normalize(text), text)
@@ -338,9 +402,17 @@ class Pipeline:
                 config.speaker.ui_labels_path, config.speaker.roster_path
             )
         self.vocabulary = vocabulary
+        # The text that must never be translated (P4, item D): the game
+        # watermark, the Windows activation watermark, ...
+        self.ignore = IgnorePatterns(config.ignore_patterns)
         self._previous_frame: Optional[np.ndarray] = None
         # block key -> first time we saw this block (debounce bookkeeping)
         self._pending: Dict[str, float] = {}
+        # The blocks that are still settling (their debounce has not expired
+        # yet). They are remembered so they can be translated as soon as the
+        # debounce expires, even when the OCR does not read them again
+        # (P4, item B).
+        self._settling: Dict[str, TextBlock] = {}
         # The blocks that are currently on the screen.
         self._known: List[TranslatedBlock] = []
         # The number of consecutive full frame refreshes that did not confirm
@@ -355,6 +427,15 @@ class Pipeline:
         self._async_translator = None
         # The timestamp of the frame that is being processed.
         self._frame_captured_at: float = 0.0
+        # The last time every known block was confirmed on the screen
+        # (P4, item A). A block that has not been confirmed for
+        # ``stale_timeout_ms`` is removed, so an overlay can never stay on
+        # the screen forever.
+        self._last_seen: Dict[str, float] = {}
+        # The number of blocks that were removed because they were stale.
+        self.stale_removed: int = 0
+        # The timing log (P4, item F).
+        self._timing_log = TimingLog(config.timings_log_path, enabled=config.timings_log_enabled)
 
     # -- async translation --------------------------------------------------
     def set_async_translator(self, async_translator) -> None:
@@ -383,7 +464,18 @@ class Pipeline:
         return screen_height / 1080.0
 
     def _debounce_ready(self, key: str, now: float) -> bool:
-        """Return True when the block has been stable long enough."""
+        """Return True when the block has been stable long enough.
+
+        The key is the **normalized source text**, not the bounding box.
+
+        P4 (item B): the key used to be the bbox, and the bbox of a line
+        that the game is still typing changes on every frame (the line grows
+        to the right). The debounce timer was therefore restarted at every
+        keystroke and it never expired, so the dialogue was **never**
+        translated. The real game test of 2026-11-28 showed exactly that:
+        the OCR found "Hello, welcome to Jinzhou City." with a confidence of
+        0.998, and no overlay was ever drawn for it.
+        """
         debounce_s = self.config.debounce_ms / 1000.0
         seen_at = self._pending.setdefault(key, now)
         return (now - seen_at) >= debounce_s
@@ -392,10 +484,53 @@ class Pipeline:
         """Forget the previous frame, the debounce state and the shown blocks."""
         self._previous_frame = None
         self._pending.clear()
+        self._settling.clear()
         self._known.clear()
         self._missing.clear()
+        self._last_seen.clear()
         self._last_full_ocr = 0.0
         self._frames_since_full = 0
+
+    def _expired_settling(self) -> List[TextBlock]:
+        """Return the blocks whose debounce expired.
+
+        A block that was read but whose debounce had not expired yet is
+        remembered (see :attr:`_settling`). When its debounce expires it is
+        translated, even when the screen did not change and the OCR did not
+        read it again.
+
+        P4 (item B): before this, a settling block was simply dropped, so it
+        never reached the translator and the dialogue was never translated.
+        """
+        if not self._settling:
+            return []
+        now = time.perf_counter()
+        debounce_s = self.config.debounce_ms / 1000.0
+        expired: List[TextBlock] = []
+        for key, block in list(self._settling.items()):
+            seen_at = self._pending.get(key)
+            if seen_at is not None and (now - seen_at) >= debounce_s:
+                expired.append(block)
+                self._settling.pop(key, None)
+        return expired
+
+    def _refresh_due(self) -> bool:
+        """Return True when the scheduled refresh has to run.
+
+        The scheduled refresh reads the whole screen (every tile), so it can
+        confirm that the text which is gone is really gone. It runs every
+        ``roi_full_refresh_ms`` or every ``roi_full_refresh_frames``,
+        whichever comes first.
+        """
+        config = self.config
+        if not config.roi_enabled:
+            return True
+        now = time.perf_counter()
+        if self._last_full_ocr == 0.0:
+            return True
+        if (now - self._last_full_ocr) * 1000.0 >= config.roi_full_refresh_ms:
+            return True
+        return self._frames_since_full >= config.roi_full_refresh_frames
 
     # -- main --------------------------------------------------------------
     def process_frame(self, frame: Frame, capture_ms: float = 0.0) -> PipelineResult:
@@ -420,29 +555,63 @@ class Pipeline:
         timings.diff = (time.perf_counter() - t0) * 1000.0
 
         if not diff.changed:
-            self._previous_frame = frame.image.copy()
-            timings.total = (time.perf_counter() - total_start) * 1000.0
-            result = PipelineResult(frame_changed=False)
-            result.timings = timings
-            return result
+            # P4 (item A): the scheduled refresh has to run even when the
+            # screen did not change. The stale overlays of the real game
+            # (2026-11-28) stayed on the screen forever because the early
+            # return below skipped the refresh on a static screen - and a
+            # static screen is exactly what follows a menu that closes.
+            #
+            # P4 (item B): the blocks whose debounce expired are translated
+            # too, even when the screen did not change, so the flow
+            # continues instead of returning here.
+            if not self._refresh_due() and not self._settling:
+                self._previous_frame = frame.image.copy()
+                timings.total = (time.perf_counter() - total_start) * 1000.0
+                result = PipelineResult(frame_changed=False)
+                result.timings = timings
+                return result
+            if self._refresh_due():
+                # The scheduled refresh runs below: it reads every tile of
+                # the screen, so it can confirm that the stale text is gone.
+                diff = DiffResult(
+                    changed=True,
+                    ratio=diff.ratio,
+                    diff_mask=diff.diff_mask,
+                    scale_factor=diff.scale_factor,
+                )
 
         # -- ROI -------------------------------------------------------------
         roi = self._decide_roi(diff, frame)
+        # The blocks whose debounce expired (P4, item B). They are
+        # translated even when the screen did not change.
+        expired: List[TextBlock] = []
 
         if roi.action == ROI_SKIP:
-            self._previous_frame = frame.image.copy()
-            timings.total = (time.perf_counter() - total_start) * 1000.0
-            result = PipelineResult(frame_changed=False)
-            result.timings = timings
-            result.roi_action = roi.action
-            return result
+            # Nothing changed on the screen, but a block whose debounce
+            # expired may still be waiting for its translation (P4, item B).
+            expired = self._expired_settling()
+            if not expired:
+                self._previous_frame = frame.image.copy()
+                timings.total = (time.perf_counter() - total_start) * 1000.0
+                result = PipelineResult(frame_changed=False)
+                result.timings = timings
+                result.roi_action = roi.action
+                return result
+            # The expired blocks are translated below, without any OCR.
+            lines = []
+            tiles_read = 0
+            tiles_total = 0
+            timings.ocr = 0.0
+        else:
+            # -- OCR ---------------------------------------------------------
+            t0 = time.perf_counter()
+            lines, tiles_read, tiles_total = self._read_text(frame, diff, roi)
+            timings.ocr = (time.perf_counter() - t0) * 1000.0
+            expired = self._expired_settling()
 
-        # -- OCR -------------------------------------------------------------
-        t0 = time.perf_counter()
-        lines, tiles_read, tiles_total = self._read_text(frame, diff, roi)
-        timings.ocr = (time.perf_counter() - t0) * 1000.0
-
-        if roi.action == ROI_FULL:
+        if roi.action == ROI_FULL or (roi.action == ROI_TILES and roi.scheduled):
+            # The scheduled refresh has covered the whole screen: the timer
+            # is reset, whatever the way it was read (P4, item A).
             self._last_full_ocr = time.perf_counter()
             self._frames_since_full = 0
 
@@ -452,6 +621,7 @@ class Pipeline:
             lines,
             conf_min=self.config.ocr_conf_min,
             min_chars=self.config.min_line_chars,
+            ignore=self.ignore,
         )
         timings.filter = (time.perf_counter() - t0) * 1000.0
 
@@ -466,17 +636,57 @@ class Pipeline:
             max_words=self.config.speaker_max_words,
             vocabulary=self.vocabulary,
         )
+        # A block whose lines are **all** UI fragments is dropped (P4, item
+        # E). The real game test of 2026-11-28 merged several unrelated UI
+        # rows into one block ("Tran That Thang 26 7 Rank 7 1") and the
+        # model translated the whole pile into gibberish.
+        #
+        # A **known** UI label ("Quest", "Inventory", ...) is kept: the
+        # player looks for it in the menu.
+        if self.translator is not None:
+            blocks = [
+                block
+                for block in blocks
+                if self._is_known_label_block(block)
+                or not is_fragment_block([ln.text for ln in block.lines])
+            ]
         timings.group = (time.perf_counter() - t0) * 1000.0
+
+        # The blocks whose debounce expired are added to the blocks of this
+        # frame: they are translated even when the OCR did not read them
+        # again (the screen did not change - P4, item B).
+        for block in expired:
+            if all(normalize(block.text) != normalize(b.text) for b in blocks):
+                blocks.append(block)
 
         # -- debounce --------------------------------------------------------
         now = time.perf_counter()
         ready_blocks: List[TextBlock] = []
         waiting: List[TextBlock] = []
         for block in blocks:
-            if self._debounce_ready(block.key, now):
+            # The debounce is keyed by the source text, not by the bbox: the
+            # bbox of a line that is being typed changes on every frame
+            # (P4, item B).
+            if self._debounce_ready(normalize(block.text), now):
                 ready_blocks.append(block)
             else:
                 waiting.append(block)
+
+        # A block that is still settling is **remembered**, so it can be
+        # translated as soon as the debounce expires - even when the screen
+        # did not change and the OCR did not read it again.
+        #
+        # P4 (item B): before this, a settling block was simply dropped. It
+        # never entered ``results`` and it never entered ``self._known``, so
+        # the next frame could not find it either and the dialogue was
+        # **never** translated. That is exactly what the real game test of
+        # 2026-11-28 showed: "Hello, welcome to Jinzhou City." was read
+        # with a confidence of 0.998 and no overlay was ever drawn.
+        for block in waiting:
+            self._settling[normalize(block.text)] = block
+        # The blocks that are ready are not settling any more.
+        for block in ready_blocks:
+            self._settling.pop(normalize(block.text), None)
 
         # -- cache + translate ------------------------------------------------
         t0 = time.perf_counter()
@@ -557,8 +767,26 @@ class Pipeline:
                     )
                 )
 
+        # A fragment of the game UI is kept in English (P4, item E). Such a
+        # block is **not** drawn over the original text: the overlay would
+        # hide the game and show exactly the same English word. This is
+        # what keeps the garbage of the real game test ("Tran That",
+        # "Comment", "MAX Ca ngoi Acent Hallowed reach Expration: 100%")
+        # off the screen.
+        results = [item for item in results if self._is_overlayable(item)]
+        newly = [item for item in newly if self._is_overlayable(item)]
+
         # -- merge with the blocks outside the ROI ---------------------------
-        results = self._merge_with_known_blocks(results, blocks, roi.action)
+        # A refresh that read the whole screen (the scheduled tiled refresh
+        # or the full-frame read) can confirm that a text is gone; a refresh
+        # that read only the changed tiles knows nothing about the rest of
+        # the screen (P4, item A).
+        confirms_screen = roi.action == ROI_FULL or (
+            roi.action == ROI_TILES and roi.scheduled
+        )
+        results = self._merge_with_known_blocks(
+            results, blocks, roi.action, confirms_screen=confirms_screen
+        )
 
         self._previous_frame = frame.image.copy()
 
@@ -574,6 +802,16 @@ class Pipeline:
             roi_action=roi.action,
             roi_rect=roi.roi,
             roi_regions=list(roi.regions),
+            tiles_read=tiles_read,
+            tiles_total=tiles_total,
+        )
+
+        # -- the timing log (P4, item F) ------------------------------------
+        self._timing_log.write(
+            timings,
+            action=roi.action,
+            kept=report.kept,
+            dropped=report.dropped,
             tiles_read=tiles_read,
             tiles_total=tiles_total,
         )
@@ -626,7 +864,7 @@ class Pipeline:
 
         # -- the tiled refresh ----------------------------------------------
         if roi.action == ROI_TILES:
-            return self._read_tiles(frame, diff)
+            return self._read_tiles(frame, diff, scheduled=roi.scheduled)
 
         # -- the per-region ROI ---------------------------------------------
         regions = roi.read_rects
@@ -649,9 +887,9 @@ class Pipeline:
         return dedupe_lines(merged), 0, 0
 
     def _read_tiles(
-        self, frame: Frame, diff: DiffResult
+        self, frame: Frame, diff: DiffResult, scheduled: bool = False
     ) -> Tuple[List[OCRLine], int, int]:
-        """Read the changed tiles of the frame.
+        """Read the tiles of the frame.
 
         The **detection** runs once on a downscaled copy of the whole frame
         and the **recognition** runs only on the text lines that fall into a
@@ -663,6 +901,13 @@ class Pipeline:
         When more than half of the tiles changed, the whole frame is read
         instead (reading the whole frame is then cheaper than reading more
         than half of the tiles).
+
+        P4 (item A): the **scheduled** refresh reads **every** tile, not
+        only the changed ones. A tile that holds no text is what confirms
+        that the text that was in it is gone, so the scheduled refresh has
+        to look at the whole screen. Reading only the changed tiles can
+        never confirm an absence, which is why the stale overlays of the
+        real game (2026-11-28) stayed on the screen forever.
         """
         config = self.config
         tile_result: TileResult = compute_tiles(
@@ -681,6 +926,11 @@ class Pipeline:
             return lines, len(tile_result.tiles), len(tile_result.tiles)
 
         rects = tile_result.changed_tiles
+        if scheduled:
+            # The scheduled refresh confirms the whole screen: every tile is
+            # read, so a tile without text confirms the absence of the text
+            # that was in it.
+            rects = list(tile_result.tiles)
         if not rects:
             return [], 0, len(tile_result.tiles)
 
@@ -689,7 +939,11 @@ class Pipeline:
             rects,
             detect_scale=config.ocr_detect_scale,
             workers=config.tile_workers,
-            intra_threads=config.tile_intra_threads,
+            # The **same** recognition pool as the full-frame read (P4,
+            # item F): a different thread count would recreate the eight
+            # ONNX sessions on every path switch, which cost 1270 ms per
+            # scheduled refresh.
+            intra_threads=config.ocr_rec_intra_threads,
         )
         return lines, len(rects), len(tile_result.tiles)
 
@@ -886,11 +1140,13 @@ class Pipeline:
                 roi.action = ROI_TILES
                 roi.roi = None
                 roi.regions = []
+                roi.scheduled = True
                 roi.reason = "scheduled tiled refresh"
             else:
                 roi.action = ROI_FULL
                 roi.roi = None
                 roi.regions = []
+                roi.scheduled = True
                 roi.reason = roi.reason + " (scheduled full refresh)"
         elif need_full and roi.action == ROI_SKIP and config.tiles_enabled:
             # Nothing changed in the regions, but the scheduled refresh
@@ -899,6 +1155,7 @@ class Pipeline:
             roi.action = ROI_TILES
             roi.roi = None
             roi.regions = []
+            roi.scheduled = True
             roi.reason = "scheduled tiled refresh"
         elif roi.action == ROI_CROP and config.tiles_enabled:
             # A big change (a menu that opens, for example) is read as a
@@ -928,20 +1185,73 @@ class Pipeline:
             return 0.0
         return inter / float(area_a)
 
+    def _is_known_label_block(self, block: TextBlock) -> bool:
+        """Return True when the block is one of the known UI labels.
+
+        A menu header ("Quest", "Skill", "Inventory", ...) is a fragment
+        too, but it is **kept**: the player looks for the original name in
+        the menu, so it is shown (in English) instead of being dropped.
+        """
+        if self.translator is None:
+            return False
+        checker = getattr(self.translator, "is_known_label", None)
+        if checker is None:
+            return False
+        return checker(block.text)
+
+    def _is_overlayable(self, item: TranslatedBlock) -> bool:
+        """Return True when the block may be drawn over the original text.
+
+        A block whose whole text is an **unknown** UI fragment is not drawn
+        (P4, item E): the overlay would cover the game to show the very same
+        English word that is already there, and the fragment itself is
+        garbage that the OCR read badly ("Tran That", "Comment",
+        "MAX Ca ngoi Acent Hallowed reach Expration: 100%").
+
+        A **known** UI label ("Quest", "Skill", ...) is still drawn: the
+        player looks for it in the menu.
+        """
+        if self.translator is None:
+            return True
+        checker = getattr(self.translator, "is_fragment", None)
+        if checker is None:
+            return True
+        if not checker(item.block.text):
+            return True
+        known = getattr(self.translator, "is_known_label", None)
+        if known is not None and known(item.block.text):
+            return True
+        return False
+
     def _merge_with_known_blocks(
         self,
         results: List[TranslatedBlock],
         blocks: List[TextBlock],
         action: str,
+        confirms_screen: bool = False,
+        now: Optional[float] = None,
     ) -> List[TranslatedBlock]:
         """Keep the translations of the text that did not change.
 
         The ROI only contains the part of the screen that changed, so the
-        blocks outside the ROI are still valid. They are kept until a full
-        frame refresh confirms that their text is gone.
+        blocks outside the ROI are still valid. They are kept until a refresh
+        that **knows the whole screen** confirms that their text is gone.
+
+        P4 (item A):
+
+        * ``confirms_screen`` is True for a refresh that read the whole
+          screen (the scheduled tiled refresh and the full-frame read). Only
+          such a refresh can confirm that a text is gone, so only such a
+          refresh may remove a block. A refresh that read only the changed
+          tiles (a big menu that opens) knows nothing about the rest of the
+          screen and must keep the other blocks.
+        * a block that has not been confirmed for ``stale_timeout_ms`` is
+          removed anyway, so an overlay can never stay on the screen
+          forever. The removal is logged.
         """
         new_texts = {normalize(b.text) for b in blocks}
         new_boxes = [b.bbox for b in blocks]
+        moment = now if now is not None else time.perf_counter()
 
         kept: List[TranslatedBlock] = []
         for old in self._known:
@@ -954,10 +1264,12 @@ class Pipeline:
             if same_text or overlapped:
                 # The block was read again: the new result replaces it.
                 self._missing.pop(old_key, None)
+                self._last_seen[old_key] = moment
                 continue
 
-            if action == ROI_CROP:
-                # Outside the ROI the old block is still valid.
+            if not confirms_screen:
+                # The refresh only read a part of the screen: the old block
+                # is still valid.
                 kept.append(old)
                 continue
 
@@ -967,12 +1279,19 @@ class Pipeline:
             self._missing[old_key] = count
             if count >= 2:
                 self._missing.pop(old_key, None)
+                self._last_seen.pop(old_key, None)
+                logger.info(
+                    "the block %r is gone, its overlay is removed", old.block.text
+                )
+                self.stale_removed += 1
                 continue
             kept.append(old)
 
         # The blocks that were read again are not missing any more.
         for block in blocks:
-            self._missing.pop(normalize(block.text), None)
+            key = normalize(block.text)
+            self._missing.pop(key, None)
+            self._last_seen[key] = moment
 
         merged = kept + list(results)
         # The order of the overlay items must follow the reading order.
@@ -980,7 +1299,40 @@ class Pipeline:
         # A copy is stored: the caller receives ``merged`` and must not see
         # it change when the pipeline is reset.
         self._known = list(merged)
+        self._remove_stale_blocks(moment)
         return merged
+
+    def _remove_stale_blocks(self, now: float) -> None:
+        """Remove the blocks that have not been confirmed for too long.
+
+        This is the safety net of item A: whatever happens in the refresh
+        logic, an overlay can never stay on the screen forever. A block is
+        removed when it has not been confirmed on the screen for
+        ``stale_timeout_ms`` (3 seconds by default).
+        """
+        timeout = self.config.stale_timeout_ms / 1000.0
+        if timeout <= 0:
+            return
+
+        survivors: List[TranslatedBlock] = []
+        for item in self._known:
+            key = normalize(item.block.text)
+            last = self._last_seen.get(key)
+            if last is not None and (now - last) >= timeout:
+                logger.info(
+                    "the block %r was not confirmed for %.1f s, its overlay "
+                    "is removed",
+                    item.block.text,
+                    timeout,
+                )
+                self.stale_removed += 1
+                self._missing.pop(key, None)
+                self._last_seen.pop(key, None)
+                continue
+            survivors.append(item)
+
+        if len(survivors) != len(self._known):
+            self._known = survivors
 
 
 def bbox_area(box: Tuple[int, int, int, int]) -> int:

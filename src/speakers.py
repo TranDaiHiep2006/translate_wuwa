@@ -151,6 +151,7 @@ BUILTIN_ROSTER: List[str] = [
     "Lumi",
     "Mornye",
     "Aalto",
+    "Mulan",
     "Xianyun",
     "Yuanwu",
     "Shenzhi",

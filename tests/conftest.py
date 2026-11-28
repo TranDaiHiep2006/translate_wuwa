@@ -110,3 +110,21 @@ def big_change_base(fixture_dir: Path):
 def big_change(fixture_dir: Path):
     """The same frame with a big menu opened over the screen (P3 fixture j)."""
     return _load(fixture_dir / "sample_j_big_change.png")
+
+
+@pytest.fixture(scope="session")
+def p4_terminal_image(fixture_dir: Path):
+    """The Terminal menu screen of the real game test (P4 fixture k-1)."""
+    return _load(fixture_dir / "sample_k_p4_terminal.png")
+
+
+@pytest.fixture(scope="session")
+def p4_gameplay_image(fixture_dir: Path):
+    """The gameplay frame without the Terminal blocks (P4 fixture k-2)."""
+    return _load(fixture_dir / "sample_k_p4_gameplay.png")
+
+
+@pytest.fixture(scope="session")
+def p4_dialogue_image(fixture_dir: Path):
+    """The Mulan dialogue of the real game test (P4 fixture l)."""
+    return _load(fixture_dir / "sample_l_p4_dialogue.png")

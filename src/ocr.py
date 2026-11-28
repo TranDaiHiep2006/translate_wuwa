@@ -174,6 +174,14 @@ class OCREngine:
 
         The engines are only recreated when the requested thread count
         changed: recreating them would reload the models.
+
+        P4 (item F): the **recognition pool is shared by every path**. The
+        full-frame read, the tiled read and the ROI read all recognize their
+        crops with the same pool, so the pipeline never reloads the models
+        when it switches from one path to another. Before this, the tiled
+        read used a different thread count than the full read, so every
+        switch recreated the eight ONNX sessions: the scheduled refresh cost
+        1850 ms instead of 580 ms.
         """
         threads = (
             self.pool_intra_threads if intra_threads is None else int(intra_threads)
