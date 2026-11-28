@@ -1960,3 +1960,28 @@ third that only the measurement revealed:
 **The next step** is the **detection model on the small frame** (the P3
 idea 1, still valid), and the cheaper absence confirmation of the
 limitation 2.
+
+---
+
+## 13. The commit and the push
+
+**The main commit:** `7d4aa30` - *"P4: fix the real-game bugs - stale
+overlays, missing dialogue, garbage fragments, ignore patterns, white
+semi-transparent overlay, timing log"*
+
+**GitHub:** <https://github.com/TranDaiHiep2006/translate_wuwa/commit/7d4aa30>
+
+**The push succeeded.** The remote `origin/main` is at `7d4aa30`, the same
+commit as the local `HEAD`:
+
+```
+$ git push origin main
+To https://github.com/TranDaiHiep2006/translate_wuwa
+   814a643..7d4aa30  main -> main
+```
+
+The P4 commit sits on top of the P3 HEAD (`814a643`); the P1/P2/P3 history
+is untouched.
+
+The three real screenshots were **not** committed: `tests/fixtures/real/`
+is in `.gitignore` and `git ls-files | Select-String real_` returns nothing.
